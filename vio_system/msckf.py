@@ -9,7 +9,59 @@ Implements Section 2.1 of Technical Report:
 """
 
 import numpy as np
-from scipy.spatial.transform import Rotation as R
+
+try:
+    from scipy.spatial.transform import Rotation as R
+except ImportError:
+    # Pure NumPy fallback cho SciPy cũ (< 1.2.0) trên Jetson Nano (Python 3.6 / JetPack 4.x)
+    class R:
+        def __init__(self, mat):
+            self._mat = np.array(mat, dtype=np.float64)
+
+        @classmethod
+        def from_matrix(cls, mat):
+            return cls(mat)
+
+        @classmethod
+        def from_euler(cls, seq, angles, degrees=False):
+            angles = np.array(angles, dtype=np.float64)
+            if degrees:
+                angles = np.deg2rad(angles)
+            r, p, y = angles[0], angles[1], angles[2]
+            cr, sr = np.cos(r), np.sin(r)
+            cp, sp = np.cos(p), np.sin(p)
+            cy, sy = np.cos(y), np.sin(y)
+            Rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float64)
+            Ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float64)
+            Rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            return cls(Rz @ Ry @ Rx)
+
+        @classmethod
+        def from_rotvec(cls, rotvec):
+            rotvec = np.array(rotvec, dtype=np.float64)
+            theta = np.linalg.norm(rotvec)
+            if theta < 1e-10:
+                return cls(np.eye(3, dtype=np.float64))
+            k = rotvec / theta
+            K = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]], dtype=np.float64)
+            mat = np.eye(3, dtype=np.float64) + np.sin(theta) * K + (1.0 - np.cos(theta)) * (K @ K)
+            return cls(mat)
+
+        def as_matrix(self):
+            return self._mat.copy()
+
+        def as_euler(self, seq, degrees=False):
+            mat = self._mat
+            pitch = np.arcsin(np.clip(-mat[2, 0], -1.0, 1.0))
+            if np.abs(np.cos(pitch)) > 1e-6:
+                roll = np.arctan2(mat[2, 1], mat[2, 2])
+                yaw = np.arctan2(mat[1, 0], mat[0, 0])
+            else:
+                roll = np.arctan2(-mat[1, 2], mat[1, 1])
+                yaw = 0.0
+            res = np.array([roll, pitch, yaw], dtype=np.float64)
+            return np.rad2deg(res) if degrees else res
+
 from typing import List, Dict, Tuple, Optional
 
 
