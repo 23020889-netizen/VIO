@@ -121,10 +121,14 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
             print(f"[DISPLAY] Khong the mo cua so X11 ({e}). Tu dong chuyen sang che do HEADLESS!")
             has_display = False
 
-    # Khởi động Web Streamer (truy cập từ xa qua trình duyệt mạng LAN/WiFi)
+    # Khởi động Web Streamer (truy cập từ xa qua trình duyệt mạng LAN/WiFi kèm bộ điều khiển góc nhìn)
     web_streamer = None
     if web:
-        web_streamer = VioWebStreamer(host="0.0.0.0", port=web_port)
+        def handle_web_command(cmd: str):
+            cur_pose = msckf.get_6dof_pose()
+            visualizer.set_view_preset(cmd, drone_yaw=cur_pose.get('yaw', 0.0))
+
+        web_streamer = VioWebStreamer(host="0.0.0.0", port=web_port, on_command=handle_web_command)
         if web_streamer.start():
             ips = get_local_ip_addresses()
             print("-" * 70)
@@ -132,10 +136,11 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
             print(f"   Dashboard 3D dang phat qua HTTP tai port {web_port}:")
             for ip in ips:
                 print(f"   -> http://{ip}:{web_port}")
-            print("   Mo dia chi tren bang trinh duyet tren Laptop de xem 3D thoi gian thuc!")
+            print("   Mo dia chi tren bang trinh duyet tren Laptop de xem 3D thoi gian thuc & tuong tac!")
             print("-" * 70)
         else:
             web_streamer = None
+
 
 
     last_frame_time = time.time()
@@ -187,7 +192,7 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
                     pass
 
             # 4.3 Tích lũy đám mây điểm 3D toàn cục (Global Voxel Map) khi di chuyển
-            msckf.accumulate_dense_map(depth_meters, step=16)
+            msckf.accumulate_dense_map(depth_meters, step=20)
 
             # Vẽ các điểm đặc trưng KLT lên khung hình camera
             for fid, (px, py) in current_pts.items():

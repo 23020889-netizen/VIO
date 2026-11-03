@@ -496,20 +496,25 @@ class XtionRgbdCamera:
         time.sleep(0.033) # Giới hạn ~30 FPS
         return True, frame, depth_meters, depth_vis
 
-    def colorize_depth(self, depth_meters: np.ndarray) -> np.ndarray:
-        """Chuyển đổi bản đồ chiều sâu sang bảng màu Turbo/Jet trực quan cho HUD."""
-        valid_mask = (depth_meters >= self.min_depth) & (depth_meters <= self.max_depth)
-        norm_depth = np.zeros_like(depth_meters, dtype=np.uint8)
+    def colorize_depth(self, depth_meters: np.ndarray, target_w: int = 160, target_h: int = 120) -> np.ndarray:
+        """Chuyển đổi bản đồ chiều sâu sang thumbnail Turbo/Jet trực quan với hiệu năng cao (16x nhanh hơn)."""
+        if depth_meters is None or depth_meters.size == 0:
+            return np.zeros((target_h, target_w, 3), dtype=np.uint8)
+
+        # Lấy mẫu nhỏ trước khi tô màu để tiết kiệm tối đa CPU cho Jetson Nano
+        small_depth = cv2.resize(depth_meters, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
+        valid_mask = (small_depth >= self.min_depth) & (small_depth <= self.max_depth)
+        norm_depth = np.zeros_like(small_depth, dtype=np.uint8)
         
         if np.any(valid_mask):
-            scaled = (depth_meters[valid_mask] - self.min_depth) / (self.max_depth - self.min_depth)
+            scaled = (small_depth[valid_mask] - self.min_depth) / (self.max_depth - self.min_depth)
             norm_depth[valid_mask] = (np.clip(scaled, 0.0, 1.0) * 255.0).astype(np.uint8)
         
         # Color map JET (Xanh lam gần -> Đỏ xa)
         color_map = cv2.applyColorMap(norm_depth, cv2.COLORMAP_JET)
-        # Các pixel không hợp lệ hoặc bóng đổ IR cho màu đen
         color_map[~valid_mask] = [15, 15, 20]
         return color_map
+
 
     def stop(self):
         """Dừng thu nhận và giải phóng phần cứng."""

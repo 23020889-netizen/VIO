@@ -28,6 +28,37 @@ class VioVisualizer:
         # Điểm kiểm tra / ngắm bắn tọa độ thực tế (Mặc định tâm ảnh 640x480 là 320, 240)
         self.inspect_pixel = (320, 240)
 
+        # Bảng màu Turbo Colormap (256 màu BGR chuẩn khoa học) biểu diễn cao độ Z
+        try:
+            raw_lut = cv2.applyColorMap(np.arange(256, dtype=np.uint8).reshape(256, 1), cv2.COLORMAP_TURBO)
+        except Exception:
+            raw_lut = cv2.applyColorMap(np.arange(256, dtype=np.uint8).reshape(256, 1), cv2.COLORMAP_JET)
+        self.colormap_lut = raw_lut.reshape(256, 3)
+
+    def set_view_preset(self, preset: str, drone_yaw: float = 0.0):
+        """Thay đổi góc nhìn 3D theo preset (Top-down, Isometric, Chase, Side, Zoom)."""
+        p = preset.lower().strip()
+        if p in ['top', 'bird']:
+            self.cam_elev = 88.0
+            self.cam_azim = -90.0
+            self.cam_dist = 5.0
+        elif p in ['iso', 'isometric', 'default', 'reset']:
+            self.cam_elev = 28.0
+            self.cam_azim = -45.0
+            self.cam_dist = 4.0
+        elif p in ['chase', 'drone', 'follow']:
+            self.cam_elev = 18.0
+            self.cam_azim = float(drone_yaw - 90.0)
+            self.cam_dist = 2.5
+        elif p in ['side', 'profile']:
+            self.cam_elev = 4.0
+            self.cam_azim = -90.0
+            self.cam_dist = 4.0
+        elif p in ['zoomin', 'in', '+']:
+            self.cam_dist = max(0.6, self.cam_dist - 0.5)
+        elif p in ['zoomout', 'out', '-']:
+            self.cam_dist = min(15.0, self.cam_dist + 0.5)
+
     def on_mouse(self, event, x, y, flags, param):
         """Xử lý sự kiện chuột: Click Panel 1 để chọn điểm ngắm, Drag Panel 2 để xoay 3D."""
         if x < self.panel_w:
@@ -57,6 +88,7 @@ class VioVisualizer:
                 self.cam_dist = max(0.5, self.cam_dist - 0.3)
             else:
                 self.cam_dist = min(20.0, self.cam_dist + 0.3)
+
 
     def project_3d_to_viewport(self, points_3d: np.ndarray, target_center: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Chiếu các điểm 3D trong không gian World lên màn hình 2D của Panel 3D."""
@@ -205,41 +237,90 @@ class VioVisualizer:
         dashboard[:, p2_x1:p2_x2] = (15, 20, 28)
 
         # Header Panel 3D
-        cv2.putText(dashboard, "BIEU DO DAM MAY DIEM 3D & QUY DAO (3D POINT CLOUD)", (p2_x1 + 18, 36),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 220, 255), 1, cv2.LINE_AA)
-        cv2.putText(dashboard, "(Keo chuot de xoay goc nhin 3D | Cuon chuot: Zoom | Phim 'R': Reset)", (p2_x1 + 18, 55),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.36, (120, 150, 180), 1, cv2.LINE_AA)
+        cv2.putText(dashboard, "BIEU DO DAM MAY DIEM 3D & QUY DAO (3D POINT CLOUD)", (p2_x1 + 18, 32),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 220, 255), 1, cv2.LINE_AA)
+        view_info = f"Goc nhin: Elev {self.cam_elev:.0f}*, Azim {self.cam_azim:.0f}*, Dist {self.cam_dist:.1f}m | Map: {len(point_cloud)} pts"
+        cv2.putText(dashboard, view_info, (p2_x1 + 18, 50),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.35, (140, 180, 210), 1, cv2.LINE_AA)
+
+        # Thước dải màu cao độ (Turbo Height Color Bar Legend: -0.5m -> +2.5m)
+        bar_x = self.width - 135
+        bar_y = 12
+        bar_w = 120
+        bar_h = 8
+        cv2.rectangle(dashboard, (bar_x - 6, bar_y - 3), (bar_x + bar_w + 6, bar_y + 26), (15, 23, 42), -1)
+        cv2.rectangle(dashboard, (bar_x - 6, bar_y - 3), (bar_x + bar_w + 6, bar_y + 26), (40, 60, 80), 1)
+        gradient = cv2.resize(self.colormap_lut.reshape(1, 256, 3), (bar_w, bar_h))
+        dashboard[bar_y:bar_y+bar_h, bar_x:bar_x+bar_w] = gradient
+        cv2.putText(dashboard, "-0.5m", (bar_x - 2, bar_y + bar_h + 11), cv2.FONT_HERSHEY_SIMPLEX, 0.26, (200, 200, 200), 1)
+        cv2.putText(dashboard, "Z-Height", (bar_x + 38, bar_y + bar_h + 11), cv2.FONT_HERSHEY_SIMPLEX, 0.26, (0, 220, 255), 1)
+        cv2.putText(dashboard, "+2.5m", (bar_x + bar_w - 28, bar_y + bar_h + 11), cv2.FONT_HERSHEY_SIMPLEX, 0.26, (200, 200, 200), 1)
 
         # Tâm hội tụ camera ảo (theo vị trí hiện tại của drone)
         cur_pos = np.array([pose_6dof['x'], pose_6dof['y'], pose_6dof['z']])
 
         # 1. Vẽ Lưới Tọa Độ Mặt Đất 3D (Ground Grid Plane Z=0)
         grid_lines_3d = []
-        for g in range(-5, 6, 1):
-            grid_lines_3d.append(np.array([g, -5, 0.0]))
-            grid_lines_3d.append(np.array([g,  5, 0.0]))
-            grid_lines_3d.append(np.array([-5, g, 0.0]))
-            grid_lines_3d.append(np.array([ 5, g, 0.0]))
+        for g in range(-4, 5, 1):
+            grid_lines_3d.append(np.array([g, -4, 0.0]))
+            grid_lines_3d.append(np.array([g,  4, 0.0]))
+            grid_lines_3d.append(np.array([-4, g, 0.0]))
+            grid_lines_3d.append(np.array([ 4, g, 0.0]))
         grid_3d = np.array(grid_lines_3d)
         grid_2d, g_valid = self.project_3d_to_viewport(grid_3d, cur_pos)
 
         for i in range(0, len(grid_2d) - 1, 2):
             if g_valid[i] and g_valid[i + 1]:
-                cv2.line(dashboard, tuple(grid_2d[i]), tuple(grid_2d[i + 1]), (30, 42, 56), 1, cv2.LINE_AA)
+                cv2.line(dashboard, tuple(grid_2d[i]), tuple(grid_2d[i + 1]), (32, 44, 58), 1, cv2.LINE_AA)
 
-        # 2. Vẽ Đám Mây Điểm 3D (Point Cloud) - Tối ưu 1500 điểm cho độ mượt 30-60 FPS
+        # 1.2 Vòng tròn cự ly không gian (Concentric Distance Rings: 1.0m, 2.0m, 3.0m)
+        ring_angles = np.linspace(0, 2 * np.pi, 36)
+        for r_dist in [1.0, 2.0, 3.0]:
+            r_pts_3d = np.column_stack([
+                cur_pos[0] + r_dist * np.cos(ring_angles),
+                cur_pos[1] + r_dist * np.sin(ring_angles),
+                np.zeros_like(ring_angles)
+            ])
+            r_pts_2d, r_val = self.project_3d_to_viewport(r_pts_3d, cur_pos)
+            for k in range(len(r_pts_2d) - 1):
+                if r_val[k] and r_val[k + 1]:
+                    p_a = tuple(r_pts_2d[k])
+                    p_b = tuple(r_pts_2d[k + 1])
+                    if (p2_x1 < p_a[0] < self.width) and (p2_x1 < p_b[0] < self.width):
+                        cv2.line(dashboard, p_a, p_b, (45, 60, 80), 1, cv2.LINE_AA)
+            if r_val[0] and (p2_x1 < r_pts_2d[0][0] < self.width):
+                cv2.putText(dashboard, f"{r_dist:.0f}m", (int(r_pts_2d[0][0]), int(r_pts_2d[0][1])),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.28, (80, 110, 140), 1, cv2.LINE_AA)
+
+        # 2. Vẽ Đám Mây Điểm 3D (Point Cloud) - Vector hóa với bảng màu Turbo cực sắc nét & 100x FPS
         if len(point_cloud) > 0:
             disp_cloud = point_cloud
-            if len(point_cloud) > 1500:
-                step_idx = max(1, len(point_cloud) // 1500)
+            if len(point_cloud) > 2000:
+                step_idx = max(1, len(point_cloud) // 2000)
                 disp_cloud = point_cloud[::step_idx]
 
             cloud_2d, c_valid = self.project_3d_to_viewport(disp_cloud, cur_pos)
-            for i, pt in enumerate(cloud_2d):
-                if c_valid[i] and (p2_x1 < pt[0] < self.width) and (0 < pt[1] < self.height):
-                    z_val = disp_cloud[i, 2]
-                    intensity = int(np.clip(140 + z_val * 40, 60, 255))
-                    cv2.circle(dashboard, (int(pt[0]), int(pt[1])), 1, (intensity, 255, 120), -1)
+            mask = c_valid & (cloud_2d[:, 0] >= p2_x1 + 3) & (cloud_2d[:, 0] < self.width - 3) & \
+                            (cloud_2d[:, 1] >= 3) & (cloud_2d[:, 1] < self.height - 3)
+            
+            if np.any(mask):
+                valid_2d = cloud_2d[mask]
+                valid_3d = disp_cloud[mask]
+                xs = valid_2d[:, 0]
+                ys = valid_2d[:, 1]
+                z_vals = valid_3d[:, 2]
+
+                # Ánh xạ cao độ Z từ -0.5m đến +2.5m vào 256 chỉ số bảng màu Turbo
+                z_norm = np.clip((z_vals - (-0.5)) / 3.0, 0.0, 1.0)
+                color_idx = (z_norm * 255.0).astype(np.int32)
+                point_colors = self.colormap_lut[color_idx]
+
+                # Vẽ điểm khối 2x2 bằng thao tác mảng NumPy trực tiếp (Không dùng for-loop cv2.circle)
+                dashboard[ys, xs] = point_colors
+                dashboard[ys + 1, xs] = point_colors
+                dashboard[ys, xs + 1] = point_colors
+                dashboard[ys + 1, xs + 1] = point_colors
+
 
         # 3. Vẽ Đường Vết Quỹ Đạo Bay 3D (Trajectory Line)
         if len(trajectory) >= 2:

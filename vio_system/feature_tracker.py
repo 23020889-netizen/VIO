@@ -24,6 +24,7 @@ class FeatureTracker:
         self.tracks: Dict[int, List[Tuple[float, float]]] = {}
         # Vị trí hiện tại: {feature_id: (x, y)}
         self.current_points: Dict[int, Tuple[float, float]] = {}
+        self.frame_counter = 0
 
         # Tham số KLT LK Optical Flow
         self.lk_params = dict(
@@ -90,9 +91,12 @@ class FeatureTracker:
             lost_tracks[fid] = self.tracks.pop(fid, [])
 
         self.current_points = new_current
+        self.frame_counter += 1
 
-        # 3. Bổ sung điểm mới nếu số lượng điểm bám tụt xuống dưới ngưỡng
-        if len(self.current_points) < self.max_features:
+        # 3. Hysteresis Redetection: Tiết kiệm CPU Jetson Nano
+        # Chỉ chạy goodFeaturesToTrack (tốn 15ms) khi số điểm tụt < 70% hoặc định kỳ 15 frames
+        min_feature_thresh = int(self.max_features * 0.70)
+        if len(self.current_points) < min_feature_thresh or (self.frame_counter % 15 == 0 and len(self.current_points) < self.max_features):
             self._detect_features_in_grid(gray)
 
         self.prev_gray = gray
