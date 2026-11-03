@@ -11,9 +11,9 @@ echo "    ISILAB - CAI DAT DRIVER ASUS XTION PRO CHO JETSON NANO"
 echo "=================================================================="
 
 # 1. Cài đặt các gói thư viện OpenNI2 & libusb chính thức của Ubuntu
-echo "[1/4] Dang cai dat libopenni2-dev, openni2-utils va libusb..."
+echo "[1/4] Dang cai dat libopenni2-dev, openni2-utils, libusb va python3-pip..."
 sudo apt-get update
-sudo apt-get install -y libopenni2-dev libopenni2-0 openni2-utils libusb-1.0-0-dev
+sudo apt-get install -y libopenni2-dev libopenni2-0 openni2-utils libusb-1.0-0-dev python3-pip python3-setuptools python3-dev
 
 # 2. Cấu hình quyền truy cập cổng USB (Udev Rules) cho Asus Xtion Pro (VID 1D27, PID 0601)
 echo "[2/4] Cau hinh quy tac udev rules (557-primesense-usb.rules)..."
