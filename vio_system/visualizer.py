@@ -96,8 +96,8 @@ class VioVisualizer:
         u = center_x + (pts_cam[:, 0] / denom) * focal
         v = center_y + (pts_cam[:, 1] / denom) * focal
 
-        u_clipped = np.clip(np.nan_to_num(u, nan=-9999.0, posinf=9999.0, neginf=-9999.0), -10000, 10000)
-        v_clipped = np.clip(np.nan_to_num(v, nan=-9999.0, posinf=9999.0, neginf=-9999.0), -10000, 10000)
+        u_clipped = np.clip(np.nan_to_num(u), -10000, 10000)
+        v_clipped = np.clip(np.nan_to_num(v), -10000, 10000)
 
         pts_2d = np.column_stack([u_clipped, v_clipped]).astype(int)
         return pts_2d, valid
