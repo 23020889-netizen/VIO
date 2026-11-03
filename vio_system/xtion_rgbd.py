@@ -322,30 +322,35 @@ class XtionRgbdCamera:
         else:
             search_dirs = [
                 self.openni2_dir,
+                "/usr/lib",
+                "/usr/lib/aarch64-linux-gnu",
+                "/usr/lib/x86_64-linux-gnu",
+                "/usr/lib/OpenNI2/Drivers",
                 os.environ.get("OPENNI2_REDIST64"),
                 os.environ.get("OPENNI2_REDIST"),
-                "/usr/lib/OpenNI2/Drivers",
-                "/usr/lib/aarch64-linux-gnu/OpenNI2/Drivers",
-                "/usr/lib/x86_64-linux-gnu/OpenNI2/Drivers",
-                "/usr/lib"
             ]
         valid_dir = None
         for d in search_dirs:
             if d and os.path.exists(d):
+                if os.name != 'nt' and not (os.path.exists(os.path.join(d, "libOpenNI2.so")) or os.path.exists(os.path.join(d, "libOpenNI2.so.0"))):
+                    continue
                 valid_dir = d
                 break
 
         try:
             if not openni2.is_initialized():
                 try:
-                    if valid_dir and os.name == 'nt':
+                    if valid_dir:
                         openni2.initialize(valid_dir)
-                    elif valid_dir and os.path.exists(os.path.join(valid_dir, "libOpenNI2.so")):
-                        openni2.initialize(valid_dir)
+                    elif os.name != 'nt' and os.path.exists("/usr/lib"):
+                        openni2.initialize("/usr/lib")
                     else:
                         openni2.initialize()
                 except Exception:
-                    openni2.initialize()
+                    try:
+                        openni2.initialize("/usr/lib")
+                    except Exception:
+                        openni2.initialize()
 
             self.device = openni2.Device.open_any()
             print(f"[XTION_RGBD] OpenNI2 Device Opened: {self.device.get_device_info().name}")
