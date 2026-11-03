@@ -10,7 +10,20 @@ import re
 import time
 import threading
 from collections import deque
-from dataclasses import dataclass
+try:
+    from dataclasses import dataclass
+except ImportError:
+    # Fallback cho Python 3.6 trên Jetson Nano (JetPack 4.x)
+    def dataclass(cls):
+        def __init__(self, timestamp, accel, gyro, rpy_deg, tag="PX4_EKF"):
+            self.timestamp = timestamp
+            self.accel = accel
+            self.gyro = gyro
+            self.rpy_deg = rpy_deg
+            self.tag = tag
+        cls.__init__ = __init__
+        return cls
+
 from typing import Optional, List, Tuple
 import numpy as np
 
