@@ -309,15 +309,26 @@ class XtionRgbdCamera:
     def _try_init_openni2(self) -> bool:
         """Thử tìm kiếm và mở thiết bị qua OpenNI2 (Native C++ Driver)."""
         local_redist = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools", "openni2", "Redist"))
-        search_dirs = [
-            self.openni2_dir,
-            local_redist,
-            os.environ.get("OPENNI2_REDIST64"),
-            os.environ.get("OPENNI2_REDIST"),
-            r"C:\Program Files\OpenNI2\Redist",
-            r"C:\Program Files (x86)\OpenNI2\Redist",
-            r"C:\OpenNI2\Redist"
-        ]
+        if os.name == 'nt':
+            search_dirs = [
+                self.openni2_dir,
+                local_redist,
+                os.environ.get("OPENNI2_REDIST64"),
+                os.environ.get("OPENNI2_REDIST"),
+                r"C:\Program Files\OpenNI2\Redist",
+                r"C:\Program Files (x86)\OpenNI2\Redist",
+                r"C:\OpenNI2\Redist"
+            ]
+        else:
+            search_dirs = [
+                self.openni2_dir,
+                os.environ.get("OPENNI2_REDIST64"),
+                os.environ.get("OPENNI2_REDIST"),
+                "/usr/lib/OpenNI2/Drivers",
+                "/usr/lib/aarch64-linux-gnu/OpenNI2/Drivers",
+                "/usr/lib/x86_64-linux-gnu/OpenNI2/Drivers",
+                "/usr/lib"
+            ]
         valid_dir = None
         for d in search_dirs:
             if d and os.path.exists(d):
@@ -326,9 +337,14 @@ class XtionRgbdCamera:
 
         try:
             if not openni2.is_initialized():
-                if valid_dir:
-                    openni2.initialize(valid_dir)
-                else:
+                try:
+                    if valid_dir and os.name == 'nt':
+                        openni2.initialize(valid_dir)
+                    elif valid_dir and os.path.exists(os.path.join(valid_dir, "libOpenNI2.so")):
+                        openni2.initialize(valid_dir)
+                    else:
+                        openni2.initialize()
+                except Exception:
                     openni2.initialize()
 
             self.device = openni2.Device.open_any()
