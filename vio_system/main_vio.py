@@ -124,9 +124,16 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
     # Khởi động Web Streamer (truy cập từ xa qua trình duyệt mạng LAN/WiFi kèm bộ điều khiển góc nhìn)
     web_streamer = None
     if web:
-        def handle_web_command(cmd: str):
-            cur_pose = msckf.get_6dof_pose()
-            visualizer.set_view_preset(cmd, drone_yaw=cur_pose.get('yaw', 0.0))
+        def handle_web_command(cmd_data):
+            if isinstance(cmd_data, dict):
+                if 'target_u' in cmd_data and 'target_v' in cmd_data:
+                    visualizer.inspect_pixel = (int(cmd_data['target_u']), int(cmd_data['target_v']))
+                if 'cmd' in cmd_data:
+                    cur_pose = msckf.get_6dof_pose()
+                    visualizer.set_view_preset(cmd_data['cmd'], drone_yaw=cur_pose.get('yaw', 0.0))
+            elif isinstance(cmd_data, str):
+                cur_pose = msckf.get_6dof_pose()
+                visualizer.set_view_preset(cmd_data, drone_yaw=cur_pose.get('yaw', 0.0))
 
         web_streamer = VioWebStreamer(host="0.0.0.0", port=web_port, on_command=handle_web_command)
         if web_streamer.start():
@@ -225,15 +232,41 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
                       f"RPY:[{pose_6dof['roll']:+5.1f}*, {pose_6dof['pitch']:+5.1f}*, {pose_6dof['yaw']:+5.1f}*] | "
                       f"{tar_log} | 3D Map: {len(point_cloud):4d} pts | FPS: {fps:.1f}")
 
-            # --- BƯỚC 6: RENDER DASHBOARD TÍCH HỢP ---
-            dashboard = visualizer.render(frame, pose_6dof, point_cloud, trajectory, imu_tag, fps,
-                                          depth_vis=depth_vis, target_3d=target_3d, cam_pos_3d=cam_pos_3d,
-                                          cam_name=cam_name)
-
+            # --- BƯỚC 6: TRUYỀN DỮ LIỆU ĐẾN WEB STREAMER & HIỂN THỊ CỬA SỔ ---
             if web_streamer is not None:
-                web_streamer.update_frame(dashboard)
+                # Cập nhật trực tiếp khung hình Camera RGB (đã có điểm đặc trưng KLT) và Xtion Depth
+                web_streamer.update_frame(frame)
+                if depth_vis is not None:
+                    web_streamer.update_depth(depth_vis)
+
+                # Giới hạn số điểm truyền qua HTTP JSON để giảm tải mạng và giữ 30+ FPS ổn định
+                sampled_cloud = point_cloud
+                if len(point_cloud) > 2500:
+                    step = max(1, len(point_cloud) // 2500)
+                    sampled_cloud = point_cloud[::step]
+
+                telemetry = {
+                    "pose": pose_6dof,
+                    "velocity": {
+                        "vx": float(msckf.v_wi[0]),
+                        "vy": float(msckf.v_wi[1]),
+                        "vz": float(msckf.v_wi[2])
+                    },
+                    "target_3d": [float(target_3d[0]), float(target_3d[1]), float(target_3d[2]), float(target_3d[3])] if target_3d else None,
+                    "target_uv": list(visualizer.inspect_pixel),
+                    "fps": float(fps),
+                    "imu_tag": imu_tag,
+                    "cam_name": cam_name,
+                    "point_count": int(len(point_cloud)),
+                    "trajectory": trajectory[-150:].tolist() if hasattr(trajectory, 'tolist') else list(trajectory[-150:]),
+                    "point_cloud": sampled_cloud.tolist() if hasattr(sampled_cloud, 'tolist') else list(sampled_cloud)
+                }
+                web_streamer.update_telemetry(telemetry)
 
             if has_display:
+                dashboard = visualizer.render(frame, pose_6dof, point_cloud, trajectory, imu_tag, fps,
+                                              depth_vis=depth_vis, target_3d=target_3d, cam_pos_3d=cam_pos_3d,
+                                              cam_name=cam_name)
                 cv2.imshow(window_name, dashboard)
 
                 # Kiểm tra người dùng đóng cửa sổ trực tiếp bằng nút X

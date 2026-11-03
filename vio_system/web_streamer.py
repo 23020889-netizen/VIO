@@ -1,18 +1,20 @@
 """
-ISILAB VIO System - High-Performance Asynchronous MJPEG Web Streamer
-Streams real-time 30 FPS VIO HUD & 3D Point Cloud Viewport to any browser
-over HTTP (LAN/Wi-Fi/Ethernet) using Python standard library only.
-Includes asynchronous background JPEG encoding and interactive 3D viewpoint controls.
+ISILAB VIO System - High-Performance Web Dashboard & MJPEG Streamer
+Streams real-time 30 FPS VIO HUD, Asus Xtion Depth, 6-DoF Telemetry, and
+WebGL 3D Point Cloud to any browser over HTTP (LAN/Wi-Fi/Ethernet).
+Supports client GPU-accelerated Three.js 3D rendering and interactive UV point picking.
 """
 
 import sys
+import os
+import json
 import time
 import socket
 import threading
 from urllib.parse import urlparse, parse_qs
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
-from typing import Optional, List, Callable
+from typing import Optional, List, Callable, Union, Dict, Any
 import cv2
 import numpy as np
 
@@ -43,39 +45,87 @@ def get_local_ip_addresses() -> List[str]:
 
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
-    """Multi-threaded HTTP Server for smooth parallel video streaming."""
+    """Multi-threaded HTTP Server for smooth parallel video streaming & API requests."""
     daemon_threads = True
     allow_reuse_address = True
 
 
 class VioWebStreamer:
     """
-    HTTP MJPEG Video Streaming Server:
+    HTTP MJPEG Video & Telemetry Streaming Server:
     - Port mặc định: 8080
-    - Route '/': Trang web HTML5 Dark Mode hiển thị trực tiếp luồng VIO 3D với nút điều khiển góc nhìn.
-    - Route '/stream.mjpg': Luồng multipart/x-mixed-replace JPEG 30 FPS.
-    - Route '/api/control?cmd=...': Nhận lệnh điều khiển góc nhìn 3D từ xa (Top, Iso, Chase, Zoom, Reset).
+    - Route '/': Giao diện HTML5 Cyber Glassmorphism hiển thị 3D Point Cloud WebGL (Three.js),
+               Camera RGB, Xtion Depth, IMU Horizon và ma trận 6-DoF.
+    - Route '/stream.mjpg': Luồng multipart/x-mixed-replace JPEG RGB 30 FPS.
+    - Route '/depth.mjpg': Luồng multipart/x-mixed-replace JPEG Xtion Depth 25 FPS.
+    - Route '/api/telemetry': JSON trả về 6-DoF Pose, Velocity, Target 3D, Point Cloud, Trajectory.
+    - Route '/api/control': Nhận lệnh đổi góc nhìn (cmd) và tọa độ chọn điểm đo (target_u, target_v).
     """
     def __init__(self, host: str = "0.0.0.0", port: int = 8080,
-                 on_command: Optional[Callable[[str], None]] = None):
+                 on_command: Optional[Callable[[Union[str, Dict[str, Any]]], None]] = None):
         self.host = host
         self.port = port
         self.on_command = on_command
         
         self.latest_jpeg: Optional[bytes] = None
+        self.latest_depth_jpeg: Optional[bytes] = None
         self.latest_raw_frame: Optional[np.ndarray] = None
+        self.latest_raw_depth: Optional[np.ndarray] = None
+        self.latest_telemetry: Dict[str, Any] = {
+            "pose": {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+            "velocity": {"vx": 0.0, "vy": 0.0, "vz": 0.0},
+            "target_3d": None,
+            "target_uv": [320, 240],
+            "fps": 30.0,
+            "imu_tag": "STANDBY",
+            "cam_name": "Asus Xtion Pro",
+            "point_count": 0,
+            "trajectory": [],
+            "point_cloud": []
+        }
+        
         self.frame_event = threading.Event()
+        self.depth_event = threading.Event()
         
         self.lock = threading.Lock()
+        self.telemetry_lock = threading.Lock()
+        
         self.running = False
         self.server: Optional[ThreadedHTTPServer] = None
         self.server_thread: Optional[threading.Thread] = None
         self.encoder_thread: Optional[threading.Thread] = None
+        
+        self._cached_html: Optional[str] = None
+
+    def get_html(self) -> str:
+        """Đọc và cache giao diện isilab_vio_3d_dashboard.html từ thư mục dự án."""
+        if self._cached_html is not None:
+            return self._cached_html
+
+        search_paths = [
+            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "web_simulator", "isilab_vio_3d_dashboard.html"),
+            os.path.join(os.getcwd(), "tools", "web_simulator", "isilab_vio_3d_dashboard.html"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "isilab_vio_3d_dashboard.html"),
+        ]
+        
+        for p in search_paths:
+            if os.path.isfile(p):
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        self._cached_html = f.read()
+                        return self._cached_html
+                except Exception as e:
+                    print(f"[WEB_STREAM] Loi doc giao dien {p}: {e}")
+
+        # Fallback HTML đơn giản nếu file chưa tải kịp
+        return """<!DOCTYPE html><html><head><title>ISILAB VIO</title></head>
+        <body style='background:#0b0f19;color:#38bdf8;text-align:center;'>
+        <h1>ISILAB VIO - Stream Đang Khởi Động...</h1><img src='/stream.mjpg'/></body></html>"""
 
     def update_frame(self, frame_bgr: np.ndarray):
         """
-        Cập nhật khung hình BGR mới nhất một cách bất đồng bộ (Non-blocking).
-        Hàm này trả về ngay lập tức trong 0.001ms, không làm nghẽn luồng xử lý VIO chính.
+        Cập nhật khung hình RGB BGR mới nhất một cách bất đồng bộ (Non-blocking).
+        Hàm này trả về ngay lập tức trong <0.01ms, không làm nghẽn luồng xử lý VIO chính.
         """
         if frame_bgr is None:
             return
@@ -83,26 +133,62 @@ class VioWebStreamer:
             self.latest_raw_frame = frame_bgr
         self.frame_event.set()
 
-    def _encode_worker(self):
-        """Worker thread mã hóa JPEG chạy ngầm độc lập."""
-        while self.running:
-            if not self.frame_event.wait(timeout=0.04):
-                continue
-            self.frame_event.clear()
+    def update_depth(self, depth_vis_bgr: np.ndarray):
+        """Cập nhật khung hình biểu diễn Depth thumbnail (Non-blocking)."""
+        if depth_vis_bgr is None:
+            return
+        with self.lock:
+            self.latest_raw_depth = depth_vis_bgr
+        self.depth_event.set()
 
-            with self.lock:
-                frame = self.latest_raw_frame
-            
-            if frame is not None:
-                # Nén JPEG chất lượng 70 để tiết kiệm tối đa CPU cho Jetson Nano
-                ret, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
-                if ret:
-                    with self.lock:
-                        self.latest_jpeg = jpeg.tobytes()
+    def update_telemetry(self, telemetry: Dict[str, Any]):
+        """Cập nhật dữ liệu đo đạc VIO 6-DoF, Target 3D và Point Cloud."""
+        if not telemetry:
+            return
+        with self.telemetry_lock:
+            self.latest_telemetry = telemetry
 
     def get_frame(self) -> Optional[bytes]:
         with self.lock:
             return self.latest_jpeg
+
+    def get_depth_frame(self) -> Optional[bytes]:
+        with self.lock:
+            return self.latest_depth_jpeg
+
+    def get_telemetry(self) -> Dict[str, Any]:
+        with self.telemetry_lock:
+            return dict(self.latest_telemetry)
+
+    def _encode_worker(self):
+        """Worker thread mã hóa JPEG chạy ngầm độc lập cho cả RGB và Depth."""
+        while self.running:
+            got_frame = self.frame_event.wait(timeout=0.035)
+            got_depth = self.depth_event.is_set()
+
+            if not (got_frame or got_depth):
+                continue
+
+            if got_frame:
+                self.frame_event.clear()
+                with self.lock:
+                    frame = self.latest_raw_frame
+                if frame is not None:
+                    # Nén JPEG chất lượng 70 để tiết kiệm tối đa CPU cho Jetson Nano
+                    ret, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                    if ret:
+                        with self.lock:
+                            self.latest_jpeg = jpeg.tobytes()
+
+            if got_depth:
+                self.depth_event.clear()
+                with self.lock:
+                    d_frame = self.latest_raw_depth
+                if d_frame is not None:
+                    ret_d, jpeg_d = cv2.imencode('.jpg', d_frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                    if ret_d:
+                        with self.lock:
+                            self.latest_depth_jpeg = jpeg_d.tobytes()
 
     def start(self) -> bool:
         """Khởi động Web Server và worker mã hóa trong tiến trình daemon ngầm."""
@@ -116,186 +202,73 @@ class VioWebStreamer:
                 parsed = urlparse(self.path)
                 path = parsed.path
 
-                # Xử lý lệnh điều khiển góc nhìn 3D từ Web Browser
+                # 1. API: Điều khiển & tương tác góc nhìn hoặc chọn tọa độ điểm đo (Target UV)
                 if path == '/api/control':
                     qs = parse_qs(parsed.query)
                     cmd = qs.get('cmd', [''])[0]
-                    if cmd and streamer_self.on_command:
+                    target_u = qs.get('target_u', [None])[0]
+                    target_v = qs.get('target_v', [None])[0]
+
+                    payload = {}
+                    if cmd:
+                        payload['cmd'] = cmd
+                    if target_u is not None and target_v is not None:
                         try:
-                            streamer_self.on_command(cmd)
+                            payload['target_u'] = int(target_u)
+                            payload['target_v'] = int(target_v)
+                        except (ValueError, TypeError):
+                            pass
+
+                    if streamer_self.on_command and payload:
+                        try:
+                            if len(payload) == 1 and 'cmd' in payload:
+                                streamer_self.on_command(cmd)
+                            else:
+                                streamer_self.on_command(payload)
                         except Exception:
                             pass
+
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/json')
                     self.send_header('Access-Control-Allow-Origin', '*')
+                    self.send_header('Cache-Control', 'no-cache, private')
                     self.end_headers()
                     self.wfile.write(b'{"status":"ok"}')
                     return
 
-                if path in ['/', '/index.html']:
-                    html = """<!DOCTYPE html>
-<html lang="vi">
-<head>
-    <meta charset="utf-8">
-    <title>ISILAB VIO - Interactive 3D Dashboard</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <style>
-        * { box-sizing: border-box; }
-        body {
-            margin: 0;
-            padding: 12px;
-            background-color: #0b0f19;
-            color: #e2e8f0;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            min-height: 100vh;
-        }
-        .header {
-            text-align: center;
-            margin-bottom: 8px;
-        }
-        h1 {
-            margin: 0 0 6px 0;
-            font-size: 1.3rem;
-            font-weight: 700;
-            color: #38bdf8;
-            letter-spacing: 0.5px;
-        }
-        .badges {
-            display: flex;
-            gap: 8px;
-            justify-content: center;
-            flex-wrap: wrap;
-            margin-bottom: 8px;
-        }
-        .badge {
-            background: #1e293b;
-            color: #10b981;
-            padding: 3px 10px;
-            border-radius: 9999px;
-            font-size: 0.76rem;
-            font-weight: 600;
-            border: 1px solid rgba(16, 185, 129, 0.25);
-        }
-        .badge-alt {
-            color: #38bdf8;
-            border-color: rgba(56, 189, 248, 0.25);
-        }
-        .controls-toolbar {
-            display: flex;
-            gap: 6px;
-            flex-wrap: wrap;
-            justify-content: center;
-            margin-bottom: 10px;
-            padding: 6px 12px;
-            background: #111827;
-            border-radius: 8px;
-            border: 1px solid #1f293d;
-        }
-        .btn {
-            background: #1f293d;
-            color: #e2e8f0;
-            border: 1px solid #334155;
-            padding: 6px 12px;
-            border-radius: 6px;
-            font-size: 0.8rem;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all 0.15s ease;
-            user-select: none;
-        }
-        .btn:hover {
-            background: #0284c7;
-            color: #ffffff;
-            border-color: #38bdf8;
-            transform: translateY(-1px);
-        }
-        .btn:active {
-            transform: translateY(1px);
-        }
-        .btn-accent {
-            background: #0f766e;
-            border-color: #14b8a6;
-            color: #f0fdfa;
-        }
-        .btn-accent:hover {
-            background: #0d9488;
-        }
-        .stream-card {
-            max-width: 1320px;
-            width: 100%;
-            background: #020617;
-            border-radius: 10px;
-            border: 1px solid #334155;
-            box-shadow: 0 10px 35px rgba(0, 0, 0, 0.7);
-            overflow: hidden;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-        }
-        img {
-            width: 100%;
-            height: auto;
-            display: block;
-        }
-        .footer {
-            margin-top: 10px;
-            font-size: 0.76rem;
-            color: #64748b;
-            text-align: center;
-        }
-    </style>
-    <script>
-        function sendCmd(cmd) {
-            fetch('/api/control?cmd=' + encodeURIComponent(cmd))
-                .catch(err => console.error('Control error:', err));
-        }
-    </script>
-</head>
-<body>
-    <div class="header">
-        <h1>ISILAB VIO &bull; REAL-TIME 3D RECONSTRUCTION & 6-DoF POSE</h1>
-        <div class="badges">
-            <span class="badge">&bull; 30 FPS LIVE STREAM</span>
-            <span class="badge badge-alt">Asus Xtion Pro RGB-D</span>
-            <span class="badge">Dual IMU ESP32-C6 [PX4_EKF]</span>
-            <span class="badge badge-alt">MSCKF Nullspace</span>
-        </div>
-    </div>
-    
-    <div class="controls-toolbar">
-        <button class="btn btn-accent" onclick="sendCmd('iso')">🧊 3D Isometric</button>
-        <button class="btn" onclick="sendCmd('top')">🗺️ Top-Down (2D Map)</button>
-        <button class="btn" onclick="sendCmd('chase')">🚁 Chase Drone</button>
-        <button class="btn" onclick="sendCmd('side')">📐 Side View</button>
-        <button class="btn" onclick="sendCmd('zoomin')">🔍 Zoom In (+)</button>
-        <button class="btn" onclick="sendCmd('zoomout')">🔎 Zoom Out (-)</button>
-        <button class="btn" onclick="sendCmd('reset')">🔄 Reset View</button>
-    </div>
+                # 2. API: Dữ liệu đo đạc 6 trục, tọa độ điểm 3D và Point Cloud
+                if path == '/api/telemetry':
+                    tel = streamer_self.get_telemetry()
+                    content = json.dumps(tel).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(content)))
+                    self.send_header('Access-Control-Allow-Origin', '*')
+                    self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
+                    self.end_headers()
+                    self.wfile.write(content)
+                    return
 
-    <div class="stream-card">
-        <img src="/stream.mjpg" alt="VIO 3D Stream" />
-    </div>
-    <div class="footer">
-        ISILAB Robotics & Autonomous Systems Lab &bull; NVIDIA Jetson Nano / Linux ARM64
-    </div>
-</body>
-</html>"""
-                    content_bytes = html.encode('utf-8')
+                # 3. Giao diện Web 3D Dashboard chính (isilab_vio_3d_dashboard.html)
+                if path in ['/', '/index.html']:
+                    html_content = streamer_self.get_html()
+                    content_bytes = html_content.encode('utf-8')
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/html; charset=utf-8')
                     self.send_header('Content-Length', str(len(content_bytes)))
+                    self.send_header('Cache-Control', 'no-cache')
                     self.end_headers()
                     self.wfile.write(content_bytes)
+                    return
 
-                elif path == '/stream.mjpg':
+                # 4. Luồng Camera RGB MJPEG
+                if path == '/stream.mjpg':
                     self.send_response(200)
                     self.send_header('Age', '0')
                     self.send_header('Cache-Control', 'no-cache, private')
                     self.send_header('Pragma', 'no-cache')
                     self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=FRAME')
+                    self.send_header('Access-Control-Allow-Origin', '*')
                     self.end_headers()
                     try:
                         while streamer_self.running:
@@ -310,8 +283,33 @@ class VioWebStreamer:
                             time.sleep(0.030)
                     except (BrokenPipeError, ConnectionResetError):
                         pass
-                else:
-                    self.send_error(404, "Not Found")
+                    return
+
+                # 5. Luồng Depth MJPEG (Xtion Depth Thumbnail)
+                if path == '/depth.mjpg':
+                    self.send_response(200)
+                    self.send_header('Age', '0')
+                    self.send_header('Cache-Control', 'no-cache, private')
+                    self.send_header('Pragma', 'no-cache')
+                    self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=FRAME')
+                    self.send_header('Access-Control-Allow-Origin', '*')
+                    self.end_headers()
+                    try:
+                        while streamer_self.running:
+                            depth_frame = streamer_self.get_depth_frame()
+                            if depth_frame is not None:
+                                self.wfile.write(b'--FRAME\r\n')
+                                self.send_header('Content-Type', 'image/jpeg')
+                                self.send_header('Content-Length', str(len(depth_frame)))
+                                self.end_headers()
+                                self.wfile.write(depth_frame)
+                                self.wfile.write(b'\r\n')
+                            time.sleep(0.040)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+
+                self.send_error(404, "Not Found")
 
         try:
             self.server = ThreadedHTTPServer((self.host, self.port), StreamRequestHandler)
@@ -333,6 +331,7 @@ class VioWebStreamer:
         """Dừng server web an toàn."""
         self.running = False
         self.frame_event.set()
+        self.depth_event.set()
         if self.server:
             try:
                 self.server.shutdown()
