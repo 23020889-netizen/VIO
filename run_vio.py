@@ -28,10 +28,14 @@ if __name__ == '__main__':
     parser.add_argument("--extrinsic-z", type=float, default=0.0, help="IMU offset along Z-axis in meters (default: 0.0)")
     parser.add_argument("--voxel-size", type=float, default=0.04, help="Voxel size in meters for 3D map accumulation (default: 0.04m = 4cm)")
     parser.add_argument("--allow-webcam", action="store_true", default=True, help="Allow OpenCV camera mode (default: True)")
+    parser.add_argument("--headless", action="store_true", default=False, help="Chay che do headless khong can cua so X11 (phien SSH)")
+    parser.add_argument("--no-web", action="store_true", default=False, help="Tat che do phat live web stream")
+    parser.add_argument("--web-port", type=int, default=8080, help="Port phat web stream (default: 8080)")
     args = parser.parse_args()
 
     run_vio_pipeline(camera_id=args.camera, port=args.port, baudrate=args.baud,
                      max_features=args.features, openni2_dir=args.openni2_dir,
                      min_depth=args.min_depth, max_depth=args.max_depth,
                      extrinsic_x=args.extrinsic_x, extrinsic_y=args.extrinsic_y, extrinsic_z=args.extrinsic_z,
-                     voxel_size=args.voxel_size, allow_webcam=args.allow_webcam, mode=args.mode)
+                     voxel_size=args.voxel_size, allow_webcam=args.allow_webcam, mode=args.mode,
+                     headless=args.headless, web=(not args.no_web), web_port=args.web_port)

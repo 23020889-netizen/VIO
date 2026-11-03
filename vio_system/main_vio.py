@@ -12,6 +12,7 @@ Pipelines:
 """
 
 import sys
+import os
 import time
 import argparse
 import numpy as np
@@ -28,6 +29,8 @@ from vio_system.feature_tracker import FeatureTracker
 from vio_system.msckf import MSCKF
 from vio_system.visualizer import VioVisualizer
 from vio_system.xtion_rgbd import XtionRgbdCamera
+from vio_system.web_streamer import VioWebStreamer, get_local_ip_addresses
+
 
 
 def save_point_cloud_ply(filename: str, points: np.ndarray):
@@ -56,7 +59,8 @@ def save_trajectory_csv(filename: str, trajectory: np.ndarray):
 def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 115200, max_features: int = 120,
                      openni2_dir: str = None, min_depth: float = 0.5, max_depth: float = 3.5,
                      extrinsic_x: float = 0.08, extrinsic_y: float = 0.0, extrinsic_z: float = 0.0,
-                     voxel_size: float = 0.04, allow_webcam: bool = True, mode: str = "auto"):
+                     voxel_size: float = 0.04, allow_webcam: bool = True, mode: str = "auto",
+                     headless: bool = False, web: bool = True, web_port: int = 8080):
     print("=" * 70)
     print("   ISILAB - HE THONG DINH VI QUAN TINH THI GIAC VIO (MSCKF)")
     print(f"   Che do Camera: {mode.upper()} | IMU: ESP32-C6 [PX4_EKF]")
@@ -86,24 +90,53 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
         voxel_size=voxel_size
     )
     
-    # 4. Khởi tạo Visualizer Dashboard
+    # 4. Khởi tạo Visualizer Dashboard & Môi trường hiển thị
     print("[STEP 4/4] Khoi dong Dashboard truc quan hoa 3D thoi gian thuc...")
     visualizer = VioVisualizer(width=1280, height=540)
     
-    window_name = f"ISILAB VIO - {cam_name} RGB-D & MSCKF 6-DoF Pose"
-    cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
-    cv2.setMouseCallback(window_name, visualizer.on_mouse)
+    # Tự động phát hiện màn hình đồ họa (X11 Display trên Linux)
+    has_display = not headless
+    if has_display and sys.platform.startswith('linux'):
+        display_env = os.environ.get('DISPLAY')
+        if not display_env:
+            print("[DISPLAY] Khong tim thay bien DISPLAY (Phien SSH). Tu dong chay che do HEADLESS!")
+            has_display = False
 
-    print("-" * 70)
-    print("   [DIEU KHIEN]:")
-    print("   - Nhap chuot trai tren Panel 1 (Camera): Chon diem bat ky de xem toa do 3D trong ban do")
-    print("   - Nhap va keo chuot trai tren Panel 2 (3D): Xoay goc nhin 3D khong gian")
-    print("   - Cuon chuot tren Panel 2: Phong to / Thu nho (Zoom In / Out)")
-    print("   - Phim 'R': Dat lai goc nhin 3D mac dinh (Reset View)")
-    print("   - Phim 'S': Xuat file Point Cloud (PLY) va Trajectory (CSV)")
-    print("   - Phim 'C': Xoa sach ban do 3D cu va can chinh lai quy dao")
-    print("   - Phim 'Q' hoac 'ESC': Thoat chuong trinh")
-    print("-" * 70)
+    window_name = f"ISILAB VIO - {cam_name} RGB-D & MSCKF 6-DoF Pose"
+    if has_display:
+        try:
+            cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
+            cv2.setMouseCallback(window_name, visualizer.on_mouse)
+            print("-" * 70)
+            print("   [DIEU KHIEN CUA SO X11]:")
+            print("   - Nhap chuot trai tren Panel 1 (Camera): Chon diem bat ky de xem toa do 3D trong ban do")
+            print("   - Nhap va keo chuot trai tren Panel 2 (3D): Xoay goc nhin 3D khong gian")
+            print("   - Cuon chuot tren Panel 2: Phong to / Thu nho (Zoom In / Out)")
+            print("   - Phim 'R': Dat lai goc nhin 3D mac dinh (Reset View)")
+            print("   - Phim 'S': Xuat file Point Cloud (PLY) va Trajectory (CSV)")
+            print("   - Phim 'C': Xoa sach ban do 3D cu va can chinh lai quy dao")
+            print("   - Phim 'Q' hoac 'ESC': Thoat chuong trinh")
+            print("-" * 70)
+        except Exception as e:
+            print(f"[DISPLAY] Khong the mo cua so X11 ({e}). Tu dong chuyen sang che do HEADLESS!")
+            has_display = False
+
+    # Khởi động Web Streamer (truy cập từ xa qua trình duyệt mạng LAN/WiFi)
+    web_streamer = None
+    if web:
+        web_streamer = VioWebStreamer(host="0.0.0.0", port=web_port)
+        if web_streamer.start():
+            ips = get_local_ip_addresses()
+            print("-" * 70)
+            print("   [WEB STREAM 3D VIO LIVE]:")
+            print(f"   Dashboard 3D dang phat qua HTTP tai port {web_port}:")
+            for ip in ips:
+                print(f"   -> http://{ip}:{web_port}")
+            print("   Mo dia chi tren bang trinh duyet tren Laptop de xem 3D thoi gian thuc!")
+            print("-" * 70)
+        else:
+            web_streamer = None
+
 
     last_frame_time = time.time()
     fps = 30.0
@@ -191,44 +224,70 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
             dashboard = visualizer.render(frame, pose_6dof, point_cloud, trajectory, imu_tag, fps,
                                           depth_vis=depth_vis, target_3d=target_3d, cam_pos_3d=cam_pos_3d,
                                           cam_name=cam_name)
-            cv2.imshow(window_name, dashboard)
 
-            # Kiểm tra người dùng đóng cửa sổ trực tiếp bằng nút X
-            try:
-                if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
-                    print("[INFO] Nguoi dung da dong cua so hien thi.")
+            if web_streamer is not None:
+                web_streamer.update_frame(dashboard)
+
+            if has_display:
+                cv2.imshow(window_name, dashboard)
+
+                # Kiểm tra người dùng đóng cửa sổ trực tiếp bằng nút X
+                try:
+                    if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
+                        print("[INFO] Nguoi dung da dong cua so hien thi.")
+                        break
+                except Exception:
+                    pass
+
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord('q') or key == 27:  # 'q' hoặc ESC
+                    print("[INFO] Nguoi dung yeu cau dung chuong trinh.")
                     break
-            except Exception:
-                pass
-
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('q') or key == 27:  # 'q' hoặc ESC
-                print("[INFO] Nguoi dung yeu cau dung chuong trinh.")
-                break
-            elif key == ord('r') or key == ord('R'):
-                # Reset góc nhìn 3D
-                visualizer.cam_elev = 28.0
-                visualizer.cam_azim = -45.0
-                visualizer.cam_dist = 4.0
-                print("[INFO] Da dat lai goc nhin 3D mac dinh.")
-            elif key == ord('s') or key == ord('S'):
-                # Xuất file dữ liệu
-                save_point_cloud_ply("vio_point_cloud.ply", point_cloud)
-                save_trajectory_csv("vio_trajectory_6dof.csv", trajectory)
-            elif key == ord('c') or key == ord('C'):
-                # Xóa sạch dữ liệu đám mây điểm để cân chỉnh lại
-                msckf.point_cloud.clear()
-                msckf.global_map.clear()
-                msckf.trajectory = [msckf.p_wi.copy()]
-                print("[INFO] Da xoa sach ban do 3D va reset quy dao.")
+                elif key == ord('r') or key == ord('R'):
+                    # Reset góc nhìn 3D
+                    visualizer.cam_elev = 28.0
+                    visualizer.cam_azim = -45.0
+                    visualizer.cam_dist = 4.0
+                    print("[INFO] Da dat lai goc nhin 3D mac dinh.")
+                elif key == ord('s') or key == ord('S'):
+                    # Xuất file dữ liệu
+                    save_point_cloud_ply("vio_point_cloud.ply", point_cloud)
+                    save_trajectory_csv("vio_trajectory_6dof.csv", trajectory)
+                elif key == ord('c') or key == ord('C'):
+                    # Xóa sạch dữ liệu đám mây điểm để cân chỉnh lại
+                    msckf.point_cloud.clear()
+                    msckf.global_map.clear()
+                    msckf.trajectory = [msckf.p_wi.copy()]
+                    print("[INFO] Da xoa sach ban do 3D va reset quy dao.")
+            else:
+                # Không có X11 GUI, dừng 2ms để nhường CPU
+                time.sleep(0.002)
 
     except KeyboardInterrupt:
         print("\n[INFO] Nhan tin hieu ngat tu ban phim (Ctrl+C).")
     finally:
         print("[CLEANUP] Dang giai phong tai nguyen...")
+        if web_streamer is not None:
+            web_streamer.stop()
         camera.stop()
         imu.stop()
-        cv2.destroyAllWindows()
+        if has_display:
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
+
+        # Tự động xuất đám mây điểm và quỹ đạo khi kết thúc
+        try:
+            pc_final = msckf.get_point_cloud_numpy()
+            traj_final = msckf.get_trajectory_numpy()
+            if len(pc_final) > 0:
+                save_point_cloud_ply("vio_point_cloud.ply", pc_final)
+            if len(traj_final) > 0:
+                save_trajectory_csv("vio_trajectory_6dof.csv", traj_final)
+        except Exception:
+            pass
+
         print("[CLEANUP] He thong VIO da dung an toan.")
 
 
@@ -246,10 +305,15 @@ if __name__ == '__main__':
     parser.add_argument("--extrinsic-z", type=float, default=0.0, help="IMU offset along Z-axis in meters (default: 0.0)")
     parser.add_argument("--voxel-size", type=float, default=0.04, help="Voxel size in meters for 3D map accumulation (default: 0.04m = 4cm)")
     parser.add_argument("--allow-webcam", action="store_true", default=False, help="Allow fallback to laptop webcam if Asus Xtion Pro is not detected")
+    parser.add_argument("--headless", action="store_true", default=False, help="Chay che do headless khong can cua so X11 (phien SSH)")
+    parser.add_argument("--no-web", action="store_true", default=False, help="Tat che do phat live web stream")
+    parser.add_argument("--web-port", type=int, default=8080, help="Port phat web stream (default: 8080)")
     args = parser.parse_args()
 
     run_vio_pipeline(camera_id=args.camera, port=args.port, baudrate=args.baud,
                      max_features=args.features, openni2_dir=args.openni2_dir,
                      min_depth=args.min_depth, max_depth=args.max_depth,
                      extrinsic_x=args.extrinsic_x, extrinsic_y=args.extrinsic_y, extrinsic_z=args.extrinsic_z,
-                     voxel_size=args.voxel_size, allow_webcam=args.allow_webcam)
+                     voxel_size=args.voxel_size, allow_webcam=args.allow_webcam,
+                     headless=args.headless, web=(not args.no_web), web_port=args.web_port)
+

@@ -8,5 +8,7 @@ from vio_system.feature_tracker import FeatureTracker
 from vio_system.msckf import MSCKF, CameraPose
 from vio_system.visualizer import VioVisualizer
 from vio_system.xtion_rgbd import XtionRgbdCamera
+from vio_system.web_streamer import VioWebStreamer
 
-__all__ = ["ImuStream", "ImuSample", "FeatureTracker", "MSCKF", "CameraPose", "VioVisualizer", "XtionRgbdCamera"]
+__all__ = ["ImuStream", "ImuSample", "FeatureTracker", "MSCKF", "CameraPose", "VioVisualizer", "XtionRgbdCamera", "VioWebStreamer"]
+

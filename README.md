@@ -121,11 +121,23 @@ pip3 install -r requirements.txt
 Cắm camera Asus Xtion Pro và bo mạch ESP32-C6 vào cổng USB của Jetson Nano (cổng Serial thường là `/dev/ttyUSB0` hoặc `/dev/ttyACM0`):
 
 ```bash
-# Chạy với camera Asus Xtion Pro phần cứng:
-python3 run_vio.py --mode xtion --port /dev/ttyUSB0
+# Lệnh tiêu chuẩn (Tự động kích hoạt Web Dashboard xem 3D trực tiếp từ Laptop!):
+python3 run_vio.py --mode xtion --port /dev/ttyACM0
 ```
 
-### 4.2. Khởi chạy trên Máy Tính Windows (Chế độ OpenCV + AI Depth):
+> [!TIP]
+> **Xem Dashboard 3D Trực Tiếp Trên Trình Duyệt Laptop (Không Cần Cắm Màn Hình Vào Jetson!):**  
+> Khi chạy lệnh trên Jetson Nano qua SSH, hệ thống tự động khởi chạy Web Server phát trực tiếp luồng VIO 3D. Bạn chỉ cần mở Chrome / Edge trên laptop và truy cập:  
+> 👉 `http://192.168.137.100:8080`  
+> Luồng hình ảnh 30 FPS với Panel Camera HUD và Panel Đám mây điểm 3D sẽ hiển thị mượt mà theo thời gian thực!
+
+### 4.2. Khởi chạy với màn hình HDMI cắm trực tiếp vào Jetson Nano:
+Nếu bạn có cắm màn hình HDMI vào Jetson Nano và muốn hiển thị cửa sổ đồ họa OpenCV X11 trực tiếp lên màn hình đó:
+```bash
+DISPLAY=:0 python3 run_vio.py --mode xtion --port /dev/ttyACM0
+```
+
+### 4.3. Khởi chạy trên Máy Tính Windows (Chế độ OpenCV + AI Depth):
 ```powershell
 python run_vio.py --mode opencv --port COM13
 ```
@@ -134,11 +146,15 @@ python run_vio.py --mode opencv --port COM13
 ```bash
 --mode {auto, opencv, xtion}  # Chế độ camera: 'xtion' (OpenNI2), 'opencv' (Webcam + AI Depth), 'auto' (tự động dò)
 --camera <int>                 # Index camera OpenCV (mặc định: 0)
---port <str>                   # Cổng Serial của ESP32 (Windows: COM13, Linux: /dev/ttyUSB0)
+--port <str>                   # Cổng Serial của ESP32 (Linux: /dev/ttyACM0 hoặc /dev/ttyUSB0, Windows: COM13)
 --baud <int>                   # Baudrate IMU (mặc định: 115200)
+--headless                     # Chạy chế độ ngầm không cần X11 Display (khuyên dùng khi bay Drone tự hành)
+--no-web                       # Tắt Web Server phát stream nếu muốn tiết kiệm tài nguyên tối đa
+--web-port <int>               # Cổng mạng Web Streamer (mặc định: 8080)
 --extrinsic-x <float>          # Khoảng cách lệch trục X giữa Camera và IMU (mặc định: 0.08m = 8cm)
 --voxel-size <float>           # Kích thước voxel tích lũy bản đồ 3D (mặc định: 0.04m = 4cm)
 ```
+
 
 ---
 

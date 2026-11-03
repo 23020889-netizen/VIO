@@ -196,11 +196,16 @@ class XtionRgbdCamera:
         # OpenCV handles
         self.cap = None
 
-        # AI Depth Estimator (MiDaS v2.1)
-        self.ai_depth = AiDepthEstimator(min_depth=self.min_depth, max_depth=self.max_depth)
+        # AI Depth Estimator (Lazy-loaded MiDaS v2.1 when using standard webcam)
+        self.ai_depth = None
 
         # Fallback simulation state
         self._sim_t0 = time.time()
+
+    def _ensure_ai_depth(self):
+        """Khởi tạo MiDaS v2.1 Small ONNX Depth Estimator khi thực sự cần dùng OpenCV UVC."""
+        if self.ai_depth is None:
+            self.ai_depth = AiDepthEstimator(min_depth=self.min_depth, max_depth=self.max_depth)
 
     def start(self):
         """Khởi động luồng thu nhận hình ảnh RGB-D."""
@@ -216,6 +221,7 @@ class XtionRgbdCamera:
         if self.mode == "opencv":
             if self._try_init_opencv_uvc():
                 self.backend_mode = "UVC_OPENCV"
+                self._ensure_ai_depth()
                 self.ai_depth.start()
                 print(f"[RGBD_CAM] Connected to Camera index {self.camera_id} via OpenCV!")
                 print(f"[RGBD_CAM] Real-time AI Depth Estimator Active (MiDaS v2.1 Small @ 30+ FPS)!")
@@ -239,6 +245,7 @@ class XtionRgbdCamera:
             print("\n[RGBD_CAM] >>> KICH HOAT CHE DO OPENCV RGB-D VOI AI REAL-TIME DEPTH (MiDaS v2.1) <<<")
             if self._try_init_opencv_uvc():
                 self.backend_mode = "UVC_OPENCV"
+                self._ensure_ai_depth()
                 self.ai_depth.start()
                 print(f"[RGBD_CAM] Da mo thanh cong Camera index {self.camera_id} qua OpenCV.")
                 print(f"[RGBD_CAM] AI Depth san sang: Tinh toan chieu sau thuc te cua nguoi va vat the trong phong!")
