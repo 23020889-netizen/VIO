@@ -824,8 +824,8 @@
             let rollRad = (-7 + Math.sin(t * 1.5) * 2.5) * Math.PI / 180;
             let pitchOffset = Math.cos(t * 1.2) * 3;
             if (hasLiveConnection && liveTelemetry && liveTelemetry.pose) {
-                rollRad = (liveTelemetry.pose.roll || 0) * Math.PI / 180;
-                pitchOffset = Math.max(-hh * 0.4, Math.min(hh * 0.4, (liveTelemetry.pose.pitch || 0) * (hh / 45)));
+                rollRad = -(liveTelemetry.pose.roll || 0) * Math.PI / 180;
+                pitchOffset = Math.max(-hh * 0.4, Math.min(hh * 0.4, -(liveTelemetry.pose.pitch || 0) * (hh / 45)));
             }
 
             horizonCtx.save();
@@ -1092,7 +1092,7 @@
         const localAxisLen = 0.38;
         currentPoseGroup.add(
             createBoldAxis(new THREE.Vector3(1, 0, 0), 0xff3b3b, localAxisLen),
-            createBoldAxis(new THREE.Vector3(-0.7, -0.7, 0), 0x22c55e, localAxisLen),
+            createBoldAxis(new THREE.Vector3(0, 1, 0), 0x22c55e, localAxisLen),
             createBoldAxis(new THREE.Vector3(0, 0, 1), 0x3b82f6, localAxisLen)
         );
 
@@ -1378,7 +1378,7 @@
                 const rRad = (p.roll || 0) * Math.PI / 180;
                 const pRad = (p.pitch || 0) * Math.PI / 180;
                 const yRad = (p.yaw || 0) * Math.PI / 180;
-                currentPoseGroup.rotation.set(pRad, rRad, yRad, 'ZYX');
+                currentPoseGroup.rotation.set(rRad, pRad, yRad, 'ZYX');
 
                 if (camOrbit.mode === 'chase') {
                     camOrbit.targetAzim = (yRad * 180 / Math.PI) - 90;

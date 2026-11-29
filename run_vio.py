@@ -19,7 +19,7 @@ if __name__ == '__main__':
     parser.add_argument("--camera", type=int, default=0, help="Camera device index (default: 0)")
     parser.add_argument("--port", type=str, default=None, help="COM port (default: auto detect COM13)")
     parser.add_argument("--baud", type=int, default=115200, help="Baudrate (default: 115200)")
-    parser.add_argument("--features", type=int, default=120, help="Feature count (default: 120)")
+    parser.add_argument("--features", type=int, default=200, help="Feature count (default: 200 - VINS-Mono standard)")
     parser.add_argument("--openni2-dir", type=str, default=None, help="Path to OpenNI2 Redist folder")
     parser.add_argument("--min-depth", type=float, default=0.5, help="Min valid depth in meters (default: 0.5)")
     parser.add_argument("--max-depth", type=float, default=3.5, help="Max valid depth in meters (default: 3.5)")
@@ -31,9 +31,12 @@ if __name__ == '__main__':
     parser.add_argument("--headless", action="store_true", default=False, help="Chay che do headless khong can cua so X11 (phien SSH)")
     parser.add_argument("--no-web", action="store_true", default=False, help="Tat che do phat live web stream")
     parser.add_argument("--web-port", type=int, default=8080, help="Port phat web stream (default: 8080)")
+    parser.add_argument("--no-imu", action="store_true", default=False, help="Chay o che do Pure RGB-D Visual Odometry (khong dung IMU)")
     args = parser.parse_args()
 
-    run_vio_pipeline(camera_id=args.camera, port=args.port, baudrate=args.baud,
+    port_to_use = "none" if args.no_imu else args.port
+
+    run_vio_pipeline(camera_id=args.camera, port=port_to_use, baudrate=args.baud,
                      max_features=args.features, openni2_dir=args.openni2_dir,
                      min_depth=args.min_depth, max_depth=args.max_depth,
                      extrinsic_x=args.extrinsic_x, extrinsic_y=args.extrinsic_y, extrinsic_z=args.extrinsic_z,

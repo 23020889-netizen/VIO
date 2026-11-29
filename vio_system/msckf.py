@@ -9,6 +9,7 @@ Implements Section 2.1 of Technical Report:
 """
 
 import numpy as np
+import cv2
 
 try:
     from scipy.spatial.transform import Rotation as R
@@ -142,14 +143,21 @@ class MSCKF:
         # Đám mây điểm đặc trưng tức thời: {feature_id: np.ndarray([X, Y, Z])}
         self.point_cloud: Dict[int, np.ndarray] = {}
         
-        # Bản đồ đám mây điểm 3D tích lũy toàn cục (Global Voxel Map)
+        # Bản đồ đám mây điểm 3D tích lũy toàn cục (Global Voxel Map) tối ưu hóa
         self.voxel_size = voxel_size
-        self.global_map: Dict[Tuple[int, int, int], np.ndarray] = {}
         self.max_global_voxels = 35000
-        self._cached_cloud_pts: np.ndarray = np.empty((0, 3), dtype=np.float64)
-        self._map_dirty: bool = False
+        self.voxel_set = set()  # Tra cứu O(1) loại bỏ điểm trùng lặp
+        self.global_pts = np.zeros((self.max_global_voxels, 3), dtype=np.float32)
+        self.global_pts_count = 0
         self.last_map_pos: np.ndarray = np.array([1e9, 1e9, 1e9])
         self.frame_accum_counter: int = 0
+
+        # Bộ nhớ theo dõi Visual Odometry RGB-D & Stationary Lock
+        self.prev_rgbd_features: Dict[int, Tuple[float, float, float]] = {}
+        self.is_stationary: bool = True
+        self.last_frame_time: Optional[float] = None
+        self.last_pnp_R_wc = self.R_wi @ self.R_ci
+        self.last_pnp_p_wc = self.p_wi + self.R_wi @ self.p_ci
 
         # Quỹ đạo di chuyển (Trajectory): List các vị trí [X, Y, Z]
         self.trajectory: List[np.ndarray] = [self.p_wi.copy()]
@@ -158,10 +166,20 @@ class MSCKF:
 
     def propagate_imu(self, accel: np.ndarray, gyro: np.ndarray, timestamp: float, rpy_deg: Optional[np.ndarray] = None):
         """Tích phân trạng thái và truyền lan hiệp phương sai từ IMU kèm đồng bộ góc PX4_EKF và ZUPT."""
+        # 1. Đồng bộ góc định hướng trực tiếp từ bộ lọc tối ưu PX4_EKF phần cứng
+        if rpy_deg is not None:
+            self.R_wi = R.from_euler('xyz', rpy_deg, degrees=True).as_matrix()
+
+        # 2. KHÓA TĨNH THỊ GIÁC (VISUAL ZUPT):
+        # Khi camera ở trạng thái đứng yên theo quan sát thị giác:
+        # Triệt tiêu vận tốc = 0, khóa cứng vị trí, tuyệt đối không tích phân sai số gia tốc MEMS!
+        if self.is_stationary:
+            self.v_wi = np.zeros(3, dtype=np.float64)
+            self.last_imu_time = timestamp
+            return
+
         if self.last_imu_time is None:
             self.last_imu_time = timestamp
-            if rpy_deg is not None:
-                self.R_wi = R.from_euler('xyz', rpy_deg, degrees=True).as_matrix()
             return
 
         dt = timestamp - self.last_imu_time
@@ -169,32 +187,40 @@ class MSCKF:
         if dt <= 0.0 or dt > 0.2:
             dt = 0.01
 
-        # 1. Bù trừ Bias
-        w_hat = gyro - self.bg
-        a_hat = accel - self.ba
+        # 1. Bù trừ Bias và xử lý dữ liệu gia tốc:
+        # Nếu người dùng không dùng IMU hoặc dữ liệu gia tốc đo được là 0 (hoặc < 0.5 m/s^2),
+        # coi như thiết bị đứng yên cân bằng trọng trường (a_w = 0), tránh giả định rơi tự do!
+        acc_norm = float(np.linalg.norm(accel))
+        if acc_norm < 0.5:
+            a_w = np.zeros(3, dtype=np.float64)
+            w_hat = np.zeros(3, dtype=np.float64)
+            a_hat = np.zeros(3, dtype=np.float64)
+        else:
+            w_hat = gyro - self.bg
+            a_hat = accel - self.ba
+            # Gia tốc trong World Frame (loại bỏ trọng trường)
+            a_w = self.R_wi @ a_hat + self.gravity
 
         # 2. Định hướng: Nếu có góc tối ưu từ PX4_EKF phần cứng, đồng bộ trực tiếp
         if rpy_deg is not None:
             self.R_wi = R.from_euler('xyz', rpy_deg, degrees=True).as_matrix()
-        else:
+        elif acc_norm >= 0.5:
             delta_rot = R.from_rotvec(w_hat * dt).as_matrix()
             self.R_wi = self.R_wi @ delta_rot
-        
-        # Gia tốc trong World Frame (loại bỏ trọng trường)
-        a_w = self.R_wi @ a_hat + self.gravity
 
-        # 3. ZUPT (Zero Velocity Update): Khi cảm biến đứng yên hoặc rung nhẹ
-        gyro_norm = np.linalg.norm(w_hat)
-        acc_mag = np.linalg.norm(a_w)
-        if gyro_norm < 0.06 and acc_mag < 0.4:
-            self.v_wi *= 0.82  # Triệt tiêu trôi tích phân khi tĩnh
+        # 3. ZUPT (Zero Velocity Update): Khi gia tốc nhỏ
+        acc_mag = float(np.linalg.norm(a_w))
+        if acc_mag < 0.25:
+            self.v_wi *= 0.6
             a_w *= 0.1
 
         v_wi_new = self.v_wi + a_w * dt
-        # Giới hạn an toàn vận tốc handheld tránh bùng nổ phân kỳ số học
         v_wi_new = np.clip(v_wi_new, -2.5, 2.5)
 
-        p_wi_new = self.p_wi + self.v_wi * dt + 0.5 * a_w * (dt ** 2)
+        # THIẾT KẾ CỐT LÕI: p_wi TUYỆT ĐỐI KHÔNG được tích phân từ IMU.
+        # Lý do: Bias MEMS (~0.4 m/s²) × tích phân kép → drift tăng theo t² (hàng mét/giây).
+        # Vị trí p_wi chỉ được cập nhật DUY NHẤT bởi update_rgbd_pnp() (mỏ neo metric RGB-D).
+        # IMU chỉ được cập nhật: R_wi (góc) và v_wi (tốc độ ước tính, không dùng cho tích phân vị trí).
 
         # 4. Ma trận quá trình Phi (Error-state Jacobian 15x15)
         F = np.zeros((15, 15), dtype=np.float64)
@@ -220,9 +246,9 @@ class MSCKF:
             self.P[0:15, 15:] = Phi @ self.P[0:15, 15:]
             self.P[15:, 0:15] = self.P[0:15, 15:].T
 
-        # Cập nhật trạng thái
+        # Chỉ cập nhật vận tốc (dùng để hiển thị/log), KHÔNG tích phân vị trí.
         self.v_wi = v_wi_new
-        self.p_wi = p_wi_new
+        # self.p_wi ← KHÔNG ĐƯỢC CHẠM VÀO ĐÂY. Chỉ update_rgbd_pnp() mới được cập nhật p_wi.
 
     def augment_camera_state(self, timestamp: float):
         """Thêm tư thế camera của khung hình mới vào Cửa sổ trượt (State Augmentation)."""
@@ -308,6 +334,98 @@ class MSCKF:
             p_c = cam_latest.R_wc.T @ (p_3d - cam_latest.p_wc)
             if 0.2 < p_c[2] < 30.0:
                 self.point_cloud[fid] = p_3d
+
+    def update_rgbd_pnp(self, current_features: Dict[int, Tuple[float, float]], depth_map: np.ndarray, timestamp: float, has_real_imu: bool = True):
+        """
+        Cập nhật chuyển động 6-DoF bằng thị giác RGB-D (Visual Odometry & Stationary Lock):
+        1. Tính toán quang sai (Optical Flow) giữa 2 khung hình liên tiếp.
+        2. Nếu dịch chuyển trung vị < 0.75 px -> Xác định CAMERA ĐANG ĐỨNG YÊN (ZUPT):
+           Khóa chặt vị trí và triệt tiêu vận tốc về 0, loại bỏ hoàn toàn trôi dạt tọa độ!
+        3. Nếu di chuyển: Giải nghiệm PnP RANSAC để tính toán chính xác dịch chuyển metric 3D.
+           Khi không dùng IMU (Pure VO), tư thế 6-DoF được cập nhật trực tiếp từ PnP.
+        """
+        if not current_features:
+            self.is_stationary = True
+            self.v_wi = np.zeros(3, dtype=np.float64)
+            return
+
+        common_ids = [fid for fid in current_features if fid in self.prev_rgbd_features]
+        displacements = []
+        obj_pts_3d = []
+        img_pts_2d = []
+
+        for fid in common_ids:
+            u1, v1, z1 = self.prev_rgbd_features[fid]
+            u2, v2 = current_features[fid]
+            disp = float(np.hypot(u2 - u1, v2 - v1))
+            displacements.append(disp)
+
+            if 0.5 <= z1 <= 3.5:
+                xc1 = (u1 - self.cx) * z1 / self.fx
+                yc1 = (v1 - self.cy) * z1 / self.fy
+                zc1 = z1
+                obj_pts_3d.append([xc1, yc1, zc1])
+                img_pts_2d.append([u2, v2])
+
+        # 1. Phát hiện trạng thái đứng yên (Visual Zero-Velocity Update - ZUPT)
+        if len(displacements) >= 8:
+            med_disp = float(np.median(displacements))
+            self.is_stationary = (med_disp < 0.85)
+        elif len(displacements) == 0:
+            pass
+        else:
+            # Khi đang di chuyển làm rớt bớt điểm hoặc dịch chuyển nhanh, không được khóa tĩnh
+            self.is_stationary = False
+
+        if self.is_stationary:
+            self.v_wi = np.zeros(3, dtype=np.float64)
+
+        # 2. Ước lượng chuyển động bằng PnP RANSAC khi di chuyển
+        if (not self.is_stationary) and len(obj_pts_3d) >= 5:
+            try:
+                K = np.array([[self.fx, 0, self.cx], [0, self.fy, self.cy], [0, 0, 1]], dtype=np.float64)
+                pts_3d = np.ascontiguousarray(obj_pts_3d, dtype=np.float64).reshape(-1, 3, 1)
+                pts_2d = np.ascontiguousarray(img_pts_2d, dtype=np.float64).reshape(-1, 2, 1)
+
+                success, rvec, tvec, inliers = cv2.solvePnPRansac(
+                    pts_3d, pts_2d, K, distCoeffs=None,
+                    iterationsCount=100, reprojectionError=2.0, flags=cv2.SOLVEPNP_ITERATIVE
+                )
+                if success and inliers is not None and len(inliers) >= 5:
+                    R_21, _ = cv2.Rodrigues(rvec)
+                    t_21 = tvec.reshape(3)
+                    if float(np.linalg.norm(t_21)) < 0.5:
+                        R_wc_new = self.last_pnp_R_wc @ R_21.T
+                        p_wc_new = self.last_pnp_p_wc - R_wc_new @ t_21
+                        self.last_pnp_R_wc = R_wc_new
+                        self.last_pnp_p_wc = p_wc_new
+
+                        # MỎ NEO VỊ TRÍ THỊ GIÁC METRIC RGB-D:
+                        # Vị trí p_wi luôn được định vị bởi cảm biến độ sâu Asus Xtion Pro (chuẩn mét thực, triệt tiêu trôi gia tốc)
+                        self.p_wi = p_wc_new - self.R_wi @ self.p_ci
+                        if not has_real_imu:
+                            self.R_wi = R_wc_new @ self.R_ci.T
+                        if self.last_frame_time is not None:
+                            dt_pnp = max(timestamp - self.last_frame_time, 0.001)
+                            self.v_wi = (self.p_wi - self.trajectory[-1]) / dt_pnp if self.trajectory else np.zeros(3)
+            except Exception:
+                pass
+
+        if has_real_imu:
+            self.last_pnp_R_wc = self.R_wi @ self.R_ci
+            if not self.is_stationary:
+                self.last_pnp_p_wc = self.p_wi + self.R_wi @ self.p_ci
+
+        # 3. Lưu trữ đặc trưng cho khung hình tiếp theo
+        self.prev_rgbd_features.clear()
+        if depth_map is not None:
+            h, w = depth_map.shape[:2]
+            for fid, (u, v) in current_features.items():
+                iu, iv = int(round(u)), int(round(v))
+                if 0 <= iu < w and 0 <= iv < h:
+                    z = float(depth_map[iv, iu])
+                    self.prev_rgbd_features[fid] = (u, v, z)
+        self.last_frame_time = timestamp
 
     def update_rgbd_features(self, current_features: Dict[int, Tuple[float, float]], depth_map: np.ndarray, timestamp: float):
         """
@@ -399,15 +517,18 @@ class MSCKF:
 
     def accumulate_dense_map(self, depth_map: np.ndarray, step: int = 20):
         """
-        Tích lũy đám mây điểm 3D vào bản đồ toàn cục (Global Voxel Map) với cơ chế Keyframe tiết kiệm CPU.
+        Tích lũy đám mây điểm 3D vào bản đồ toàn cục (Global Voxel Map) với bộ đệm NumPy O(1) tốc độ cao.
         """
         if depth_map is None:
             return
 
+        # Khi đã có điểm ban đầu và camera đứng yên hoặc đã đạt dung lượng tối đa, bỏ qua để giải phóng 100% CPU
+        if self.global_pts_count >= self.max_global_voxels:
+            return
+
         self.frame_accum_counter += 1
-        # Chỉ trích xuất điểm khi camera di chuyển > 4cm hoặc định kỳ mỗi 12 frames để bảo toàn 30 FPS
         dist_moved = float(np.linalg.norm(self.p_wi - self.last_map_pos))
-        if dist_moved < 0.04 and (self.frame_accum_counter % 12 != 0):
+        if self.global_pts_count > 0 and (self.is_stationary or dist_moved < 0.04):
             return
 
         self.last_map_pos = self.p_wi.copy()
@@ -415,20 +536,21 @@ class MSCKF:
         if len(pts_w) == 0:
             return
 
-        # Vector hóa tính toán tọa độ Voxel bằng NumPy nhanh gấp 50 lần vòng lặp thuần
+        # Vector hóa tính toán tọa độ Voxel bằng NumPy
         v_coords = np.floor(pts_w / self.voxel_size).astype(np.int32)
-        added = 0
         for i in range(len(pts_w)):
             key = (int(v_coords[i, 0]), int(v_coords[i, 1]), int(v_coords[i, 2]))
-            if key not in self.global_map:
-                if len(self.global_map) >= self.max_global_voxels:
+            if key not in self.voxel_set:
+                if self.global_pts_count >= self.max_global_voxels:
                     break
-                self.global_map[key] = pts_w[i]
-                added += 1
+                self.voxel_set.add(key)
+                self.global_pts[self.global_pts_count] = pts_w[i]
+                self.global_pts_count += 1
 
-        if added > 0:
-            self._map_dirty = True
-
+    @property
+    def global_map(self):
+        """Khả năng tương thích ngược cho các hàm kiểm tra kích thước bản đồ toàn cục."""
+        return self.voxel_set
 
     def get_6dof_pose(self) -> Dict[str, float]:
         """Trả về tư thế 6 bậc tự do (6-DoF) hiện tại của vật thể."""
@@ -447,15 +569,12 @@ class MSCKF:
         }
 
     def get_point_cloud_numpy(self) -> np.ndarray:
-        """Trả về toàn bộ đám mây điểm 3D với bộ đệm mảng NumPy tối ưu tốc độ cao."""
-        if self.global_map:
-            if self._map_dirty or len(self._cached_cloud_pts) != len(self.global_map):
-                self._cached_cloud_pts = np.array(list(self.global_map.values()), dtype=np.float64)
-                self._map_dirty = False
-            return self._cached_cloud_pts
+        """Trả về toàn bộ đám mây điểm 3D với bộ đệm mảng NumPy tối ưu tốc độ cao O(1)."""
+        if self.global_pts_count > 0:
+            return self.global_pts[:self.global_pts_count]
         if self.point_cloud:
-            return np.array(list(self.point_cloud.values()), dtype=np.float64)
-        return np.empty((0, 3), dtype=np.float64)
+            return np.array(list(self.point_cloud.values()), dtype=np.float32)
+        return np.empty((0, 3), dtype=np.float32)
 
     def get_trajectory_numpy(self) -> np.ndarray:
         """Trả về đường vết quỹ đạo 3D dạng mảng numpy Mx3."""

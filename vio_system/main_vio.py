@@ -169,15 +169,17 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
             if dt_frame > 0:
                 fps = 0.9 * fps + 0.1 * (1.0 / dt_frame)
             
+            latest_sample = imu.get_latest()
+            has_real_imu = (latest_sample is not None and latest_sample.tag not in ["NO_IMU", "SIM_IMU", "DISCONNECTED", "STANDBY"])
+
             # --- BƯỚC 1: TRUYỀN LAN TRẠNG THÁI TỪ IMU (KÈM GÓC RPY PX4_EKF) ---
-            imu_samples = imu.get_between(last_frame_time, cur_time)
-            if imu_samples:
-                for s in imu_samples:
-                    msckf.propagate_imu(s.accel, s.gyro, s.timestamp, rpy_deg=s.rpy_deg)
-            else:
-                latest_imu = imu.get_latest()
-                if latest_imu:
-                    msckf.propagate_imu(latest_imu.accel, latest_imu.gyro, cur_time, rpy_deg=latest_imu.rpy_deg)
+            if has_real_imu:
+                imu_samples = imu.get_between(last_frame_time, cur_time)
+                if imu_samples:
+                    for s in imu_samples:
+                        msckf.propagate_imu(s.accel, s.gyro, s.timestamp, rpy_deg=s.rpy_deg)
+                elif latest_sample:
+                    msckf.propagate_imu(latest_sample.accel, latest_sample.gyro, cur_time, rpy_deg=latest_sample.rpy_deg)
 
             last_frame_time = cur_time
 
@@ -188,17 +190,20 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
             current_pts, lost_tracks = tracker.track(frame)
 
             # --- BƯỚC 4: CẬP NHẬT ĐO ĐẠC RGB-D & MSCKF (NULLSPACE PROJECTION) ---
-            # 4.1 Cập nhật trực tiếp Metric Depth từ cảm biến Asus Xtion Pro
+            # 4.1 Cập nhật Visual Odometry RGB-D & Khóa trạng thái đứng yên (Visual ZUPT)
+            msckf.update_rgbd_pnp(current_pts, depth_meters, cur_time, has_real_imu=has_real_imu)
+
+            # 4.2 Cập nhật trực tiếp Metric Depth từ cảm biến Asus Xtion Pro
             msckf.update_rgbd_features(current_pts, depth_meters, cur_time)
 
-            # 4.2 Cập nhật các vệt điểm vừa mất dấu bằng giải nghiệm SVD
+            # 4.3 Cập nhật các vệt điểm vừa mất dấu bằng giải nghiệm SVD
             if lost_tracks:
                 try:
                     msckf.update_lost_tracks(lost_tracks)
                 except Exception:
                     pass
 
-            # 4.3 Tích lũy đám mây điểm 3D toàn cục (Global Voxel Map) khi di chuyển
+            # 4.4 Tích lũy đám mây điểm 3D toàn cục (Global Voxel Map) khi di chuyển
             msckf.accumulate_dense_map(depth_meters, step=20)
 
             # Vẽ các điểm đặc trưng KLT lên khung hình camera
@@ -221,14 +226,14 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
             point_cloud = msckf.get_point_cloud_numpy()
             trajectory = msckf.get_trajectory_numpy()
 
-            latest_sample = imu.get_latest()
             imu_tag = latest_sample.tag if latest_sample else "DISCONNECTED"
 
             # In Terminal mỗi 30 frame (khoảng 1 giây/lần) để người dùng giám sát
             frame_count += 1
             if frame_count % 30 == 0:
+                mode_str = "STATIONARY" if msckf.is_stationary else ("VIO" if has_real_imu else "PURE_VO")
                 tar_log = f"Target:[{target_3d[0]:+.2f}, {target_3d[1]:+.2f}, {target_3d[2]:+.2f}]m (d={target_3d[3]:.2f}m)" if target_3d else "Target:N/A"
-                print(f"[VIO 6-DoF] Pos:[{pose_6dof['x']:+5.2f}, {pose_6dof['y']:+5.2f}, {pose_6dof['z']:+5.2f}] m | "
+                print(f"[{mode_str} 6-DoF] Pos:[{pose_6dof['x']:+5.2f}, {pose_6dof['y']:+5.2f}, {pose_6dof['z']:+5.2f}] m | "
                       f"RPY:[{pose_6dof['roll']:+5.1f}*, {pose_6dof['pitch']:+5.1f}*, {pose_6dof['yaw']:+5.1f}*] | "
                       f"{tar_log} | 3D Map: {len(point_cloud):4d} pts | FPS: {fps:.1f}")
 

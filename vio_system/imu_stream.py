@@ -103,22 +103,33 @@ class ImuStream:
         """Khởi động luồng đọc Serial nền."""
         self.is_running = True
         
-        if not self.port:
+        if self.port and str(self.port).lower() in ["none", "no_imu", "pure_vo"]:
+            print("[IMU_STREAM] Running in Pure Vision Mode (No IMU). IMU simulation set to stationary zero.")
+            self.is_connected = False
+            self.is_simulated = True
+        elif not self.port:
             self.port = self.find_available_port()
             
-        if self.port and SERIAL_AVAILABLE:
+        if not self.is_simulated and self.port and SERIAL_AVAILABLE:
             try:
                 self.serial_conn = serial.Serial(self.port, self.baudrate, timeout=1.0)
+                # KÍCH HOẠT DTR/RTS: Bắt buộc đối với USB-CDC của ESP32-C6 trên Linux/Jetson.
+                # Nếu DTR không được set True, firmware USB CDC của ESP32 sẽ tạm dừng không gửi byte nào!
+                try:
+                    self.serial_conn.dtr = True
+                    self.serial_conn.rts = True
+                except Exception:
+                    pass
                 self.is_connected = True
                 self.is_simulated = False
-                print(f"[IMU_STREAM] Connected successfully to hardware via {self.port} @ {self.baudrate} baud.")
+                print(f"[IMU_STREAM] Connected successfully to hardware via {self.port} @ {self.baudrate} baud (DTR/RTS Active).")
             except Exception as e:
                 print(f"[IMU_STREAM] Cannot open port {self.port}: {e}")
-                print("[IMU_STREAM] >>> Activated IMU Simulation Mode for VIO pipeline testing.")
+                print("[IMU_STREAM] >>> Activated Stationary Zero IMU Mode for VIO testing.")
                 self.is_connected = False
                 self.is_simulated = True
-        else:
-            print("[IMU_STREAM] No COM port found. Activated IMU Simulation Mode.")
+        elif not self.is_simulated:
+            print("[IMU_STREAM] No COM port found. Activated Stationary Zero IMU Mode.")
             self.is_connected = False
             self.is_simulated = True
 
@@ -126,8 +137,8 @@ class ImuStream:
         self.thread.start()
 
     def _parse_line(self, line: str) -> Optional[Tuple[str, float, float, float, float, float, float, float, float, float]]:
-        """Bóc tách gói tin Serial chống lỗi định dạng ký tự độ Unicode và nhãn phụ."""
-        m_tag = re.search(r'\[([a-zA-Z0-9_]+)\]', line)
+        """Bóc tách gói tin Serial chống lỗi định dạng ký tự độ Unicode và nhãn phụ (OPTIMAL)."""
+        m_tag = re.search(r'\[([a-zA-Z0-9_\s]+)\]', line)
         if not m_tag:
             return None
         tag = m_tag.group(1).strip()
@@ -151,23 +162,38 @@ class ImuStream:
     def _worker_loop(self):
         """Vòng lặp đọc Serial hoặc sinh dữ liệu giả lập."""
         deg2rad = np.pi / 180.0
+        seen_px4_ekf = False
         
         if self.is_connected and self.serial_conn:
             while self.is_running:
                 try:
+                    # Ngăn chặn trễ bộ đệm Serial (Buffer Latency):
+                    # Nếu bộ đệm tích tụ >512 bytes do in nhiều dòng ([MPU6050], [Xsens], [PX4_PID]),
+                    # xả sạch tức thì bằng reset_input_buffer() để chỉ đón dòng mới nhất (0ms latency)!
+                    if self.serial_conn.in_waiting > 512:
+                        self.serial_conn.reset_input_buffer()
+
                     line_bytes = self.serial_conn.readline()
                     if not line_bytes:
                         continue
                     line = line_bytes.decode('utf-8', errors='ignore').strip()
+
                     if not line.startswith('['):
                         continue
                     
                     parsed = self._parse_line(line)
                     if parsed:
                         tag, r_deg, p_deg, y_deg, ax, ay, az, gx_deg, gy_deg, gz_deg = parsed
-                        # Ưu tiên lấy gói dung hợp tối ưu PX4_EKF
-                        if tag == "PX4_EKF" or not self._has_recent_ekf():
-                            # Tự động chuẩn hóa đơn vị gia tốc: nếu gửi theo g (~1.0) thì nhân 9.80665 m/s^2
+                        
+                        if tag == "PX4_EKF" and not seen_px4_ekf:
+                            seen_px4_ekf = True
+                            print(f"[IMU_STREAM] >>> DA KHOA DONG BO THANH CONG GOI PX4_EKF: R={r_deg:+.1f}*, P={p_deg:+.1f}*, Y={y_deg:+.1f}*")
+                        elif tag == "PX4_EKF":
+                            seen_px4_ekf = True
+
+                        # Ưu tiên tuyệt đối PX4_EKF, nếu chưa nhận được PX4_EKF thì nhận tạm các gói khác để không bị mất kết nối
+                        if tag == "PX4_EKF" or not seen_px4_ekf:
+                            # Chuẩn hóa đơn vị gia tốc: nếu gửi theo g (~1.0) thì nhân 9.80665 m/s^2
                             acc_norm = np.linalg.norm([ax, ay, az])
                             if 0.5 < acc_norm < 2.0:
                                 ax *= 9.80665
@@ -184,33 +210,17 @@ class ImuStream:
                             with self.lock:
                                 self.samples.append(sample)
                 except Exception:
-                    time.sleep(0.005)
+                    time.sleep(0.002)
         else:
-            # Fallback Simulation: Sinh dữ liệu IMU mượt mà với gia tốc trọng trường ~9.81
-            start_t = time.time()
+            # Fallback Simulation: Sinh dữ liệu IMU tĩnh (Stationary Zero IMU)
+            # Tránh tự ý sinh quỹ đạo quay tròn Yaw gây trôi dạt tọa độ khi kiểm thử camera
             while self.is_running:
-                t = time.time() - start_t
-                r_deg = np.sin(t * 0.8) * 4.0
-                p_deg = np.cos(t * 0.6) * 3.5
-                y_deg = (t * 5.0) % 360.0 - 180.0
-                
-                gx = np.cos(t * 0.8) * 4.0 * 0.8 * deg2rad
-                gy = -np.sin(t * 0.6) * 3.5 * 0.6 * deg2rad
-                gz = 5.0 * deg2rad
-                
-                # Chiếu trọng lực g = 9.80665 m/s^2 theo góc R, P
-                r_rad = r_deg * deg2rad
-                p_rad = p_deg * deg2rad
-                ax = -9.80665 * np.sin(p_rad) + np.random.normal(0, 0.05)
-                ay =  9.80665 * np.sin(r_rad) * np.cos(p_rad) + np.random.normal(0, 0.05)
-                az =  9.80665 * np.cos(r_rad) * np.cos(p_rad) + np.random.normal(0, 0.05)
-                
                 sample = ImuSample(
                     timestamp=time.time(),
-                    accel=np.array([ax, ay, az], dtype=np.float64),
-                    gyro=np.array([gx, gy, gz], dtype=np.float64),
-                    rpy_deg=np.array([r_deg, p_deg, y_deg], dtype=np.float64),
-                    tag="SIM_IMU"
+                    accel=np.array([0.0, 0.0, 9.80665], dtype=np.float64),
+                    gyro=np.array([0.0, 0.0, 0.0], dtype=np.float64),
+                    rpy_deg=np.array([0.0, 0.0, 0.0], dtype=np.float64),
+                    tag="NO_IMU"
                 )
                 with self.lock:
                     self.samples.append(sample)
