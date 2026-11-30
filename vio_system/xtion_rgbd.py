@@ -202,6 +202,23 @@ class XtionRgbdCamera:
         # Fallback simulation state
         self._sim_t0 = time.time()
 
+        # Độ sâu có phải mét thật hay không: OpenNI2/Simulation = True, MiDaS (UVC) = False.
+        # MiDaS v2.1 cho độ sâu NGHỊCH ĐẢO TƯƠNG ĐỐI (chuẩn hoá theo percentile mỗi khung) nên
+        # không được dùng làm ràng buộc metric cho bộ lọc (bản cũ dùng thẳng trong PnP -> sai tỉ lệ).
+        self.depth_is_metric = True
+        self.depth_registered = True
+
+        # Timestamp khung hình (giây, đồng hồ host). Với OpenNI2 dùng timestamp phần cứng (µs)
+        # ánh xạ sang đồng hồ host -> loại bỏ jitter do thời gian đọc USB/blocking.
+        self.last_timestamp: Optional[float] = None
+        self.last_sync_error_ms: float = 0.0
+        self._hw_clock_offset: Optional[float] = None
+
+    def set_intrinsics(self, fx: float, fy: float, cx: float, cy: float):
+        """Đặt thông số nội camera đã hiệu chuẩn (vd. từ Kalibr / cv2.calibrateCamera)."""
+        self.fx, self.fy, self.cx, self.cy = float(fx), float(fy), float(cx), float(cy)
+        self.K = np.array([[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
     def _ensure_ai_depth(self):
         """Khởi tạo MiDaS v2.1 Small ONNX Depth Estimator khi thực sự cần dùng OpenCV UVC."""
         if self.ai_depth is None:
@@ -221,6 +238,7 @@ class XtionRgbdCamera:
         if self.mode == "opencv":
             if self._try_init_opencv_uvc():
                 self.backend_mode = "UVC_OPENCV"
+                self.depth_is_metric = False
                 self._ensure_ai_depth()
                 self.ai_depth.start()
                 print(f"[RGBD_CAM] Connected to Camera index {self.camera_id} via OpenCV!")
@@ -245,6 +263,7 @@ class XtionRgbdCamera:
             print("\n[RGBD_CAM] >>> KICH HOAT CHE DO OPENCV RGB-D VOI AI REAL-TIME DEPTH (MiDaS v2.1) <<<")
             if self._try_init_opencv_uvc():
                 self.backend_mode = "UVC_OPENCV"
+                self.depth_is_metric = False
                 self._ensure_ai_depth()
                 self.ai_depth.start()
                 print(f"[RGBD_CAM] Da mo thanh cong Camera index {self.camera_id} qua OpenCV.")
@@ -362,25 +381,43 @@ class XtionRgbdCamera:
             self.device = openni2.Device.open_any()
             print(f"[XTION_RGBD] OpenNI2 Device Opened: {self.device.get_device_info().name}")
 
-            # Khởi tạo Depth Stream
+            # Khởi tạo Depth & Color Stream
             self.depth_stream = self.device.create_depth_stream()
             self.depth_stream.configure_mode(self.width, self.height, 30, openni2.PIXEL_FORMAT_DEPTH_1_MM)
-            self.depth_stream.start()
-
-            # Khởi tạo Color Stream
             self.color_stream = self.device.create_color_stream()
             self.color_stream.configure_mode(self.width, self.height, 30, openni2.PIXEL_FORMAT_RGB888)
-            self.color_stream.start()
 
-            # Bật căn chỉnh phần cứng giữa Depth và Color (Hardware Registration)
-            if self.device.is_image_registration_mode_supported(openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR):
-                self.device.set_image_registration_mode(openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR)
-                print("[XTION_RGBD] Enabled Depth-to-Color Hardware Registration.")
+            # Tắt mirroring: driver PS1080 có thể bật lật ngang mặc định -> ảnh bị đảo chiều trái/phải
+            # làm đổi hướng hệ toạ độ (handedness) và sai dấu toàn bộ chuyển động ước lượng.
+            for st in (self.depth_stream, self.color_stream):
+                try:
+                    st.set_mirroring_enabled(False)
+                except Exception:
+                    pass
 
-            # Bật đồng bộ khung hình Depth-Color
-            if self.device.get_depth_color_sync_enabled():
+            # Bật căn chỉnh phần cứng Depth -> Color: pixel độ sâu (u, v) trùng pixel màu (u, v).
+            # Bắt buộc vì feature KLT được trích từ ảnh màu rồi tra độ sâu tại cùng toạ độ.
+            self.depth_registered = False
+            try:
+                if self.device.is_image_registration_mode_supported(openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR):
+                    self.device.set_image_registration_mode(openni2.IMAGE_REGISTRATION_DEPTH_TO_COLOR)
+                    self.depth_registered = True
+                    print("[XTION_RGBD] Enabled Depth-to-Color Hardware Registration.")
+            except Exception:
+                pass
+            if not self.depth_registered:
+                print("[XTION_RGBD] [WARN] Khong bat duoc Depth-to-Color registration: do sau KHONG khop pixel anh mau!")
+
+            # Bật đồng bộ khung hình Depth-Color.
+            # Bản cũ: `if get_depth_color_sync_enabled(): set(True)` -> chỉ bật khi ĐÃ bật sẵn, tức không bao giờ bật.
+            try:
                 self.device.set_depth_color_sync_enabled(True)
+            except Exception:
+                print("[XTION_RGBD] [WARN] Thiet bi khong ho tro dong bo Depth-Color.")
 
+            self.depth_stream.start()
+            self.color_stream.start()
+            self.depth_is_metric = True
             return True
         except Exception as e:
             # Không tìm thấy DLL hoặc thiết bị OpenNI2
@@ -434,6 +471,7 @@ class XtionRgbdCamera:
 
             # Đọc Depth frame (16-bit uint millimeter)
             depth_frame = self.depth_stream.read_frame()
+            self._update_hw_timestamp(color_frame, depth_frame)
             depth_data = depth_frame.get_buffer_as_uint16()
             depth_mm = np.frombuffer(depth_data, dtype=np.uint16).reshape((self.height, self.width))
 
@@ -447,8 +485,27 @@ class XtionRgbdCamera:
         except Exception:
             return False, np.empty(0), np.empty(0), np.empty(0)
 
+    def _update_hw_timestamp(self, color_frame, depth_frame):
+        """Ánh xạ timestamp phần cứng (µs) sang đồng hồ host bằng offset nhỏ nhất (ít trễ nhất)."""
+        host_now = time.time()
+        try:
+            t_c = float(color_frame.timestamp) * 1e-6
+            t_d = float(depth_frame.timestamp) * 1e-6
+        except Exception:
+            self.last_timestamp = host_now
+            return
+        self.last_sync_error_ms = abs(t_c - t_d) * 1000.0
+        offset = host_now - t_c
+        if self._hw_clock_offset is None or offset < self._hw_clock_offset:
+            self._hw_clock_offset = offset
+        else:
+            # Theo dõi trôi đồng hồ chậm (drift) giữa camera và host
+            self._hw_clock_offset += 1e-4 * (offset - self._hw_clock_offset)
+        self.last_timestamp = t_c + self._hw_clock_offset
+
     def _read_opencv_uvc(self) -> Tuple[bool, np.ndarray, np.ndarray, np.ndarray]:
         ret, frame = self.cap.read()
+        self.last_timestamp = time.time()
         if not ret or frame is None:
             return self._read_simulation()
 
@@ -467,6 +524,7 @@ class XtionRgbdCamera:
         return True, frame, depth_meters, depth_vis
 
     def _read_simulation(self) -> Tuple[bool, np.ndarray, np.ndarray, np.ndarray]:
+        self.last_timestamp = time.time()
         t = time.time() - self._sim_t0
         frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
         depth_meters = np.zeros((self.height, self.width), dtype=np.float32)

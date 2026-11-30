@@ -1,9 +1,15 @@
 """
 VIO KLT Feature Tracker Module - ISILAB VIO / UAV Project
-Implements Kanade-Lucas-Tomasi (KLT) Sparse Optical Flow with:
-1. Grid-based spatial bucketing (uniform feature distribution)
-2. Forward-Backward consistency check (outlier rejection)
-3. Multi-frame feature track ID management for MSCKF sliding window
+Front-end theo chuẩn VINS-Mono (feature_tracker_node), tối ưu cho Jetson Nano:
+1. CLAHE (clipLimit 3.0, tile 8x8)
+2. KLT Pyramidal LK (21x21, 3 tầng) + Forward-Backward consistency check
+3. Loại outlier bằng Fundamental-matrix RANSAC (VINS-Mono `rejectWithF`, ngưỡng 1 px)
+4. Mặt nạ ưu tiên track sống lâu (VINS-Mono `setMask`): điểm bám lâu được giữ, điểm mới quá gần bị bỏ
+5. Phát hiện điểm mới theo lưới (Grid bucketing) với bộ phát hiện tuỳ chọn:
+     "gftt"  : Shi-Tomasi (mặc định, giống VINS-Mono)
+     "xfeat" : mạng XFeat ONNX (learned_detector.py) - điểm lặp lại tốt hơn khi đổi sáng / mờ chuyển động
+     "auto"  : dùng XFeat nếu có file models/xfeat_detector_320x224.onnx, ngược lại Shi-Tomasi
+6. Tinh chỉnh sub-pixel (cornerSubPix) trên ảnh gốc độ phân giải đầy đủ
 """
 
 import cv2
@@ -12,105 +18,163 @@ from typing import Dict, List, Tuple, Optional
 
 
 class FeatureTracker:
-    def __init__(self, max_features: int = 200, grid_rows: int = 4, grid_cols: int = 5):
+    def __init__(self, max_features: int = 200, grid_rows: int = 4, grid_cols: int = 5,
+                 detector: str = "gftt", detector_model: Optional[str] = None,
+                 min_distance: int = 20, f_threshold: float = 1.0, max_track_len: int = 60):
         self.max_features = max_features
         self.grid_rows = grid_rows
         self.grid_cols = grid_cols
-        
+        self.min_distance = min_distance          # VINS-Mono MIN_DIST (30 px @752x480; 20 px @640x480)
+        self.f_threshold = f_threshold            # VINS-Mono F_THRESHOLD (px)
+        self.max_track_len = max_track_len
+
         self.next_feature_id = 0
         self.prev_gray: Optional[np.ndarray] = None
-        
-        # Bộ cân bằng độ tương phản thích ứng CLAHE chuẩn VINS-Mono (tăng độ nhạy vân bề mặt gấp 3 lần)
+
+        # CLAHE chuẩn VINS-Mono
         self.clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
-        
-        # Lưu trữ trạng thái điểm: {feature_id: [(x, y), (x, y), ...]} qua các khung hình
+
+        # {feature_id: [(x, y), ...]} và vị trí hiện tại {feature_id: (x, y)}
         self.tracks: Dict[int, List[Tuple[float, float]]] = {}
-        # Vị trí hiện tại: {feature_id: (x, y)}
+        self.track_age: Dict[int, int] = {}
         self.current_points: Dict[int, Tuple[float, float]] = {}
         self.frame_counter = 0
+        self.stats = {"fb_rejected": 0, "f_rejected": 0, "detected": 0}
 
-        # Tham số KLT LK Optical Flow với kim tự tháp hình ảnh 3 mức
         self.lk_params = dict(
             winSize=(21, 21),
             maxLevel=3,
             criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
         )
-
-        # Tiêu chí tinh chỉnh tọa độ góc dưới mức điểm ảnh (Sub-pixel accuracy)
         self.subpix_criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
 
+        # Bộ phát hiện điểm
+        self.detector_name = detector.lower()
+        self.learned = None
+        if self.detector_name in ("xfeat", "auto"):
+            try:
+                from vio_system.learned_detector import LearnedKeypointDetector
+                det = LearnedKeypointDetector(model_path=detector_model)
+                if det.is_loaded:
+                    self.learned = det
+            except Exception as e:
+                print(f"[TRACKER] Khong khoi tao duoc learned detector: {e}")
+            if self.learned is None:
+                if self.detector_name == "xfeat":
+                    print("[TRACKER] [WARN] Khong tim thay mo hinh XFeat ONNX -> dung Shi-Tomasi (GFTT).")
+                self.detector_name = "gftt"
+            else:
+                self.detector_name = "xfeat"
+
+    # ------------------------------------------------------------------
     def track(self, frame_bgr: np.ndarray) -> Tuple[Dict[int, Tuple[float, float]], Dict[int, List[Tuple[float, float]]]]:
         """
-        Theo dõi đặc trưng từ khung hình trước sang khung hình hiện tại theo chuẩn VINS-Mono.
-        Áp dụng tiền xử lý CLAHE và kiểm tra quang sai hai chiều (Forward-Backward consistency).
+        Theo dõi đặc trưng sang khung hiện tại.
+        Trả về (current_points, lost_tracks) - lost_tracks: {fid: lịch sử pixel} của điểm vừa mất.
         """
-        raw_gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        if frame_bgr.ndim == 3:
+            raw_gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        else:
+            raw_gray = frame_bgr
         gray = self.clahe.apply(raw_gray)
         h, w = gray.shape
-        lost_tracks = {}
+        lost_tracks: Dict[int, List[Tuple[float, float]]] = {}
 
         if self.prev_gray is None or len(self.current_points) == 0:
-            # Khởi tạo khung hình đầu tiên: phát hiện đặc trưng mới
             self._detect_features_in_grid(gray)
             self.prev_gray = gray
-            return self.current_points, lost_tracks
+            self.frame_counter += 1
+            return dict(self.current_points), lost_tracks
 
-        # 1. KLT Tracking từ prev_gray sang gray
         prev_ids = list(self.current_points.keys())
         prev_pts = np.array([self.current_points[fid] for fid in prev_ids], dtype=np.float32).reshape(-1, 1, 2)
 
-        # Forward Optical Flow
+        # 1. Forward KLT
         next_pts, status, _ = cv2.calcOpticalFlowPyrLK(self.prev_gray, gray, prev_pts, None, **self.lk_params)
-        
-        st_flat = status.flatten()
-        valid_forward_indices = np.where(st_flat == 1)[0]
+        good = status.reshape(-1) == 1
 
-        # Backward Optical Flow (Forward-Backward Consistency Check) chỉ trên các điểm bám thành công
+        # 2. Backward KLT (Forward-Backward consistency)
+        if np.any(good):
+            idx = np.where(good)[0]
+            back_pts, back_status, _ = cv2.calcOpticalFlowPyrLK(gray, self.prev_gray, next_pts[idx], None, **self.lk_params)
+            fb_err = np.linalg.norm(prev_pts[idx, 0] - back_pts[:, 0], axis=1)
+            fb_ok = (back_status.reshape(-1) == 1) & (fb_err < 1.0)
+            self.stats["fb_rejected"] += int(np.sum(~fb_ok))
+            good[idx[~fb_ok]] = False
+
+        # 3. Trong khung hình (biên 12 px)
+        p = next_pts.reshape(-1, 2)
+        inside = (p[:, 0] >= 12) & (p[:, 0] < w - 12) & (p[:, 1] >= 12) & (p[:, 1] < h - 12)
+        good &= inside
+
+        # 4. Fundamental-matrix RANSAC (VINS-Mono rejectWithF)
+        idx = np.where(good)[0]
+        if len(idx) >= 8:
+            try:
+                _, fmask = cv2.findFundamentalMat(prev_pts[idx, 0].astype(np.float64), p[idx].astype(np.float64),
+                                                  cv2.FM_RANSAC, self.f_threshold, 0.99)
+                if fmask is not None:
+                    f_ok = fmask.reshape(-1) == 1
+                    self.stats["f_rejected"] += int(np.sum(~f_ok))
+                    good[idx[~f_ok]] = False
+            except cv2.error:
+                pass
+
         new_current = {}
-        if len(valid_forward_indices) > 0:
-            fwd_valid_pts = next_pts[valid_forward_indices]
-            back_pts, back_status, _ = cv2.calcOpticalFlowPyrLK(gray, self.prev_gray, fwd_valid_pts, None, **self.lk_params)
-            back_flat = back_status.flatten()
-
-            for k, orig_idx in enumerate(valid_forward_indices):
-                fid = prev_ids[orig_idx]
-                if back_flat[k] == 1:
-                    pt_next = fwd_valid_pts[k][0]
-                    pt_back = back_pts[k][0]
-                    fb_dist = np.linalg.norm(prev_pts[orig_idx][0] - pt_back)
-
-                    # Điều kiện hợp lệ: lỗi quay về < 1.0 px và nằm trong khung hình (trừ biên 12px)
-                    if fb_dist < 1.2 and (12 <= pt_next[0] < w - 12) and (12 <= pt_next[1] < h - 12):
-                        pos = (float(pt_next[0]), float(pt_next[1]))
-                        new_current[fid] = pos
-                        self.tracks[fid].append(pos)
-                    else:
-                        lost_tracks[fid] = self.tracks.pop(fid, [])
-                else:
-                    lost_tracks[fid] = self.tracks.pop(fid, [])
-
-        # Các điểm thất bại ở forward flow
-        lost_forward_indices = np.where(st_flat != 1)[0]
-        for orig_idx in lost_forward_indices:
-            fid = prev_ids[orig_idx]
-            lost_tracks[fid] = self.tracks.pop(fid, [])
+        for k, fid in enumerate(prev_ids):
+            if good[k]:
+                pos = (float(p[k, 0]), float(p[k, 1]))
+                new_current[fid] = pos
+                hist = self.tracks.setdefault(fid, [])
+                hist.append(pos)
+                if len(hist) > self.max_track_len:
+                    del hist[0]
+                self.track_age[fid] = self.track_age.get(fid, 1) + 1
+            else:
+                lost_tracks[fid] = self.tracks.pop(fid, [])
+                self.track_age.pop(fid, None)
 
         self.current_points = new_current
         self.frame_counter += 1
 
-        # 3. Bổ sung liên tục đặc trưng: Bù đắp ngay khi số điểm tụt < 85% hoặc định kỳ 5 frames
+        # 5. Ưu tiên track sống lâu + bổ sung điểm mới
+        self._apply_track_priority_mask(gray.shape, lost_tracks)
         min_feature_thresh = int(self.max_features * 0.85)
         if len(self.current_points) < min_feature_thresh or (self.frame_counter % 5 == 0 and len(self.current_points) < self.max_features):
             self._detect_features_in_grid(gray)
 
         self.prev_gray = gray
-        return self.current_points, lost_tracks
+        return dict(self.current_points), lost_tracks
+
+    def _apply_track_priority_mask(self, shape, lost_tracks):
+        """VINS-Mono setMask: duyệt theo tuổi track giảm dần, loại điểm nằm trong vùng MIN_DIST của điểm lâu hơn."""
+        if len(self.current_points) < 2:
+            return
+        h, w = shape
+        occupied = np.zeros((h, w), dtype=np.uint8)
+        order = sorted(self.current_points.keys(), key=lambda f: -self.track_age.get(f, 1))
+        r = max(1, self.min_distance // 2)
+        kept = {}
+        for fid in order:
+            x, y = self.current_points[fid]
+            ix, iy = int(round(x)), int(round(y))
+            if occupied[min(h - 1, max(0, iy)), min(w - 1, max(0, ix))]:
+                lost_tracks[fid] = self.tracks.pop(fid, [])
+                self.track_age.pop(fid, None)
+                continue
+            kept[fid] = (x, y)
+            cv2.circle(occupied, (ix, iy), r, 1, -1)
+        self.current_points = kept
+
+    def _detect_corners(self, cell_gray, cell_mask, n):
+        if self.learned is not None:
+            return self.learned.detect(cell_gray, cell_mask, n, min_distance=self.min_distance // 2)
+        return cv2.goodFeaturesToTrack(cell_gray, maxCorners=int(n), qualityLevel=0.01,
+                                       minDistance=self.min_distance // 2, mask=cell_mask,
+                                       blockSize=3, useHarrisDetector=False, k=0.04)
 
     def _detect_features_in_grid(self, gray: np.ndarray):
-        """
-        Phát hiện điểm đặc trưng phân bố đều trên lưới không gian (Grid Spatial Bucketing) chuẩn VINS-Mono.
-        Đảm bảo điểm đặc trưng phủ kín toàn bộ khung nhìn (tránh dồn cục vào 1 góc).
-        """
+        """Phát hiện điểm mới phân bố đều trên lưới (Grid Spatial Bucketing)."""
         needed = self.max_features - len(self.current_points)
         if needed <= 0:
             return
@@ -118,65 +182,87 @@ class FeatureTracker:
         h, w = gray.shape
         cell_h = h // self.grid_rows
         cell_w = w // self.grid_cols
-        target_per_cell = max(5, self.max_features // (self.grid_rows * self.grid_cols))
+        target_per_cell = max(2, int(np.ceil(self.max_features / float(self.grid_rows * self.grid_cols))))
 
-        # 1. Thống kê số lượng điểm hiện có trong từng ô lưới
         grid_counts = np.zeros((self.grid_rows, self.grid_cols), dtype=int)
-        mask = np.ones((h, w), dtype=np.uint8) * 255
-        # Trừ viền an toàn 12px
+        mask = np.full((h, w), 255, dtype=np.uint8)
         mask[:12, :] = 0
         mask[-12:, :] = 0
         mask[:, :12] = 0
         mask[:, -12:] = 0
-
-        # Đánh dấu vùng lân cận các điểm cũ (bán kính 10px) để tránh trùng lặp
-        for fid, (x, y) in self.current_points.items():
+        for (x, y) in self.current_points.values():
             ix, iy = int(round(x)), int(round(y))
             r = min(self.grid_rows - 1, max(0, iy // cell_h))
             c = min(self.grid_cols - 1, max(0, ix // cell_w))
             grid_counts[r, c] += 1
-            if 0 <= ix < w and 0 <= iy < h:
-                cv2.circle(mask, (ix, iy), 10, 0, -1)
+            cv2.circle(mask, (ix, iy), self.min_distance, 0, -1)
 
-        # 2. Phát hiện bổ sung đặc trưng cho các ô còn thiếu (Spatial Bucketing)
+        # Với XFeat: chạy mạng MỘT lần trên toàn ảnh rồi chia lưới (rẻ hơn chạy từng ô)
+        full_score = None
+        if self.learned is not None:
+            try:
+                full_score = self.learned.score_map(gray)
+            except Exception as e:
+                print(f"[TRACKER] XFeat loi ({e}) -> chuyen sang Shi-Tomasi.")
+                self.learned = None
+                self.detector_name = "gftt"
+
         for r in range(self.grid_rows):
             for c in range(self.grid_cols):
                 if len(self.current_points) >= self.max_features:
-                    break
-                cell_needed = target_per_cell - grid_counts[r, c]
+                    return
+                cell_needed = min(target_per_cell - grid_counts[r, c], self.max_features - len(self.current_points))
                 if cell_needed <= 0:
                     continue
-
                 y1, y2 = r * cell_h, (r + 1) * cell_h
                 x1, x2 = c * cell_w, (c + 1) * cell_w
                 cell_gray = gray[y1:y2, x1:x2]
                 cell_mask = mask[y1:y2, x1:x2]
 
-                corners = cv2.goodFeaturesToTrack(
-                    cell_gray,
-                    maxCorners=cell_needed,
-                    qualityLevel=0.008,
-                    minDistance=10,
-                    mask=cell_mask,
-                    blockSize=3,
-                    useHarrisDetector=False,
-                    k=0.04
-                )
-                if corners is not None:
-                    # Tinh chỉnh tọa độ dưới mức điểm ảnh (Sub-pixel accuracy)
-                    try:
-                        corners = cv2.cornerSubPix(cell_gray, corners, (5, 5), (-1, -1), self.subpix_criteria)
-                    except Exception:
-                        pass
+                if full_score is not None:
+                    corners = self._pick_from_score(full_score[y1:y2, x1:x2], cell_mask, cell_needed)
+                else:
+                    corners = self._detect_corners(cell_gray, cell_mask, cell_needed)
+                if corners is None or len(corners) == 0:
+                    continue
+                try:
+                    corners = cv2.cornerSubPix(cell_gray, corners.astype(np.float32), (5, 5), (-1, -1), self.subpix_criteria)
+                except cv2.error:
+                    pass
 
-                    for pt in corners:
-                        gx = float(pt[0][0] + x1)
-                        gy = float(pt[0][1] + y1)
-                        fid = self.next_feature_id
-                        self.next_feature_id += 1
-                        self.current_points[fid] = (gx, gy)
-                        self.tracks[fid] = [(gx, gy)]
-                        cv2.circle(mask, (int(round(gx)), int(round(gy))), 10, 0, -1)
+                for pt in corners:
+                    gx = float(pt[0][0] + x1)
+                    gy = float(pt[0][1] + y1)
+                    ix, iy = int(round(gx)), int(round(gy))
+                    if not (0 <= ix < w and 0 <= iy < h) or mask[iy, ix] == 0:
+                        continue
+                    fid = self.next_feature_id
+                    self.next_feature_id += 1
+                    self.current_points[fid] = (gx, gy)
+                    self.tracks[fid] = [(gx, gy)]
+                    self.track_age[fid] = 1
+                    self.stats["detected"] += 1
+                    cv2.circle(mask, (ix, iy), self.min_distance, 0, -1)
+
+    def _pick_from_score(self, score: np.ndarray, mask: np.ndarray, n: int) -> Optional[np.ndarray]:
+        thr = self.learned.threshold
+        s = np.where(mask > 0, score, 0.0).astype(np.float32)
+        local_max = cv2.dilate(s, np.ones((5, 5), np.uint8))
+        ys, xs = np.where((s >= local_max) & (s > thr))
+        if len(xs) == 0:
+            return None
+        order = np.argsort(-s[ys, xs])
+        taken = np.zeros(s.shape, dtype=np.uint8)
+        pts = []
+        for i in order:
+            x, y = xs[i], ys[i]
+            if taken[y, x]:
+                continue
+            pts.append((float(x), float(y)))
+            cv2.circle(taken, (int(x), int(y)), max(1, self.min_distance // 2), 1, -1)
+            if len(pts) >= n:
+                break
+        return np.array(pts, dtype=np.float32).reshape(-1, 1, 2) if pts else None
 
     def draw_tracks(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Vẽ trực quan các vệt chuyển động quang học lên khung hình."""
@@ -185,13 +271,11 @@ class FeatureTracker:
             if len(pts) < 1:
                 continue
             cur = (int(pts[-1][0]), int(pts[-1][1]))
-            # Vệt đuôi chuyển động
             if len(pts) >= 2:
                 for j in range(max(0, len(pts) - 6), len(pts) - 1):
                     p1 = (int(pts[j][0]), int(pts[j][1]))
                     p2 = (int(pts[j + 1][0]), int(pts[j + 1][1]))
                     cv2.line(vis, p1, p2, (0, 255, 255), 1, cv2.LINE_AA)
-            # Điểm bám hiện tại (Xanh lá nếu bám lâu, Xanh lam nếu mới)
             color = (0, 255, 0) if len(pts) >= 4 else (255, 200, 0)
             cv2.circle(vis, cur, 3, color, -1, cv2.LINE_AA)
         return vis

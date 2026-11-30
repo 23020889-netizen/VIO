@@ -176,3 +176,61 @@ python run_vio.py --mode opencv --port COM13
 
 Chi tiết về thiết kế mạch, sơ đồ chân nối MPU-6050 qua I2C, Xsens MTi-3 qua UART, bộ lọc dung hợp PX4 EKF và phân hệ điều khiển 4 động cơ Quadcopter xem tại:  
 👉 [**`firmware/dual_imu_esp32c6/README.md`**](./firmware/dual_imu_esp32c6/README.md).
+---
+
+## 🔍 7. Kiểm Tra Logic & Nâng Cấp VIO (Camera RGB-D · Xsens · Bộ lọc MSCKF)
+
+### 7.1. Bộ lọc MSCKF (`vio_system/msckf.py`)
+| Vấn đề ở bản cũ | Sửa |
+|---|---|
+| Không có bước cập nhật Kalman nào: `update_lost_tracks` chỉ tam giác hoá để vẽ, ma trận `P` tăng nhưng không bao giờ được dùng | Cập nhật EKF thật: (1) RGB-D frame-to-frame metric, (2) MSCKF multi-state chiếu nullspace, (3) attitude update, (4) ZUPT; Chi-square gating, nén QR, Joseph form |
+| Vị trí bị **ghi đè** bởi PnP, góc bị **ghi đè** bởi RPY của PX4_EKF → IMU không đóng góp vào vị trí, hiệp phương sai sai lệch | Strapdown IMU đầy đủ (R, v, p) + PnP chỉ dùng loại outlier / dự đoán ở chế độ Pure VO |
+| Quan sát lệch 1 khung khi ghép `pts[-n:]` với `sliding_window[-n:]` | Lưu quan sát theo `frame_id` của clone |
+| `dt <= 0` bị gán `dt = 0.01` → tích phân thừa mẫu trùng | Bỏ qua mẫu trùng |
+| Visual ZUPT khoá nhầm khi di chuyển chậm (quang sai < 0.85 px) | Phải được IMU xác nhận đứng yên (|ω| < 0.03 rad/s, ||a|−g| < 0.25 m/s²) |
+| Độ sâu lấy 1 pixel (lỗ / biên vật thể) | Trung vị cửa sổ 5×5 + loại biên gián đoạn, nhiễu σz = 1.2 mm + 1.9 mm·(z−0.4)² |
+
+Kiểm chứng trên dữ liệu tổng hợp có ground-truth (`tests/test_msckf_synthetic.py`, IMU có nhiễu + bias, làm tròn như firmware):
+
+| | Bản cũ (IMU lý tưởng) | Bản mới |
+|---|---|---|
+| RMSE vị trí, IMU 100 Hz | 2.1 cm | **0.4 cm** |
+| RMSE vị trí, IMU 20 Hz (firmware hiện tại) | 2.1 cm | **1.0 cm** |
+| Không có độ sâu (chỉ MSCKF nullspace), 4 s | — | 3.8 cm |
+
+Thời gian xử lý bộ lọc ~4 ms/khung (CPU x86); toàn pipeline 36 → 13.6 ms/khung sau khi vector hoá.
+
+### 7.2. Camera RGB-D (`vio_system/xtion_rgbd.py`)
+- Đồng bộ Depth-Color trước đây **không bao giờ được bật** (điều kiện đảo ngược) → nay bật thật.
+- Tắt mirroring của driver PS1080 (ảnh lật ngang làm đảo hệ toạ độ).
+- Dùng timestamp phần cứng (µs) của OpenNI2, ánh xạ sang đồng hồ host.
+- MiDaS (chế độ webcam) cho độ sâu **tương đối** → không còn được dùng như mét thật trong bộ lọc.
+- Tham số nội `--intrinsics fx,fy,cx,cy` (525 là giá trị của Kinect; nên hiệu chuẩn lại cho Xtion).
+
+### 7.3. IMU Xsens (`vio_system/imu_stream.py`, firmware)
+- `--imu-source xsens|px4_ekf|auto` (mặc định `auto` = ưu tiên gói `[Xsens]` 6 trục thuần).
+- Bỏ `reset_input_buffer()` ở 512 byte (mỗi chu kỳ firmware in ~600 byte → mất mẫu liên tục).
+- Đơn vị gia tốc được khoá một lần (bản cũ nhân 9.8 cho từng mẫu có |a| ∈ (0.5, 2) m/s²).
+- Dò cổng: bỏ qua `/dev/ttyS*`, `/dev/ttyTHS*` của Jetson Nano, ưu tiên VID ESP32 `303A`.
+- Firmware: chỉ in `[Xsens]` khi gói Xbus còn mới (< 300 ms); tăng độ phân giải lên 0.001 m/s², 0.01 °/s.
+- **Khuyến nghị**: tăng tần số gói IMU từ 20 Hz lên ≥ 100 Hz (gói nhị phân hoặc dòng rút gọn chỉ chứa Xsens).
+
+### 7.4. Ngoại tham Camera → IMU
+Mặc định `identity` (giữ hành vi cũ) nghĩa là trục quang học z của camera trùng trục z (hướng lên) của IMU – chỉ đúng khi camera nhìn thẳng lên. Với camera nhìn về trước:
+```bash
+python3 run_vio.py --mode xtion --cam-imu-preset forward_flu --imu-source xsens
+```
+hoặc dùng kết quả hiệu chuẩn Kalibr: `--extrinsic-rpy roll,pitch,yaw --extrinsic-x ... --extrinsic-y ... --extrinsic-z ...`.
+
+### 7.5. Nâng cấp trích xuất đặc trưng (`--detector`)
+- `gftt` (mặc định): Shi-Tomasi theo chuẩn VINS-Mono, thêm F-matrix RANSAC (1 px) và mặt nạ ưu tiên track lâu.
+- `xfeat`: bộ phát hiện học sâu **XFeat** (CVPR 2024, Apache-2.0) chạy ONNX ở 320×224, chỉ chạy khi cần bổ sung điểm; tracking vẫn bằng KLT nên tốc độ trên Jetson Nano gần như không đổi.
+
+Xuất mô hình trên PC có PyTorch, rồi chép sang Jetson:
+```bash
+git clone https://github.com/verlab/accelerated_features.git
+python3 tools/export_xfeat_onnx.py --xfeat-repo accelerated_features --width 320 --height 224
+```
+```bash
+python3 run_vio.py --mode xtion --detector xfeat
+```

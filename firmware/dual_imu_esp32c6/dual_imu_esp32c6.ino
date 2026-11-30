@@ -50,8 +50,12 @@ void printTelemetry() {
     }
 
     // 2. Dữ liệu Xsens MTi-3 (UART)
-    if (xsensData.has_orientation || xsensData.has_accel) {
-        Serial.printf("[Xsens  ] R:%6.1f° P:%6.1f° Y:%6.1f° | Acc:[%6.2f,%6.2f,%6.2f] | Gyr:[%6.1f,%6.1f,%6.1f]\n",
+    // Chỉ in khi gói Xbus còn "tươi" (< 300 ms). Trước đây mất kết nối UART1 vẫn in giá trị cũ mãi,
+    // khiến VIO (nguồn IMU = Xsens) tích phân dữ liệu đóng băng.
+    // Độ phân giải: gia tốc 0.001 m/s^2, gyro 0.01 °/s (bản cũ 0.01 m/s^2 và 0.1 °/s ~ 1.7e-3 rad/s
+    // lượng tử hoá, lớn hơn bias-stability của MTi-3 khoảng 10 lần).
+    if ((xsensData.has_orientation || xsensData.has_accel) && (millis() - xsensData.last_packet_ms < 300)) {
+        Serial.printf("[Xsens  ] R:%6.1f° P:%6.1f° Y:%6.1f° | Acc:[%7.3f,%7.3f,%7.3f] | Gyr:[%7.2f,%7.2f,%7.2f]\n",
                       xsensData.roll, xsensData.pitch, xsensData.yaw,
                       xsensData.ax,   xsensData.ay,   xsensData.az,
                       xsensData.gx,   xsensData.gy,   xsensData.gz);
@@ -60,7 +64,7 @@ void printTelemetry() {
     }
 
     // 3. Dữ liệu dung hợp EKF chuẩn PX4 (OPTIMAL FUSION OUTPUT)
-    Serial.printf("[PX4_EKF] R:%6.1f° P:%6.1f° Y:%6.1f° | Acc:[%6.2f,%6.2f,%6.2f] | Gyr:[%6.1f,%6.1f,%6.1f] (OPTIMAL)\n",
+    Serial.printf("[PX4_EKF] R:%6.1f° P:%6.1f° Y:%6.1f° | Acc:[%7.3f,%7.3f,%7.3f] | Gyr:[%7.2f,%7.2f,%7.2f] (OPTIMAL)\n",
                   fusedData.roll, fusedData.pitch, fusedData.yaw,
                   fusedData.ax,   fusedData.ay,   fusedData.az,
                   fusedData.gx,   fusedData.gy,   fusedData.gz);
