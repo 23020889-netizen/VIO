@@ -1,0 +1,180 @@
+[sudo] password for isilab: ======================================================================
+   ISILAB - HE THONG DINH VI QUAN TINH THI GIAC VIO (MSCKF)
+   Che do Camera: XTION | IMU: ESP32-C6 Xsens MTi-3 (nguon: auto)
+   Cau hinh Extrinsic: Lech truc X = +0.080 m (Y=+0.000, Z=+0.000)
+======================================================================
+[STEP 1/4] Khoi tao bo thu nhan IMU (Baudrate 115200)...
+[IMU_STREAM] Connected successfully to hardware via /dev/ttyACM0 @ 115200 baud (DTR/RTS Active).
+[STEP 2/4] Khoi tao Camera RGB-D (ID 0, Mode 'xtion')...
+[IMU_STREAM] >>> Nhan goi Xsens: R=+1.2*, P=+3.4*, Y=+59.2*
+[IMU_STREAM] Nguon IMU cho VIO: [Xsens]
+[XTION_RGBD] OpenNI2 Device Opened: b'PS1080'
+[IMU_STREAM] Don vi gia toc: m/s^2 (|a| trung vi = 9.46)
+[XTION_RGBD] Enabled Depth-to-Color Hardware Registration.
+[XTION_RGBD] Connected successfully to Asus Xtion Pro via OpenNI2!
+[XTION_RGBD] 100% Native RGB (640x480) & Real 16-bit Millimeter Depth Active!
+[INFO] Camera san sang: 640x480 | Backend: OPENNI2 (Asus Xtion Pro)
+[STEP 3/4] Khoi tao KLT Feature Tracker & Bo loc MSCKF...
+[INFO] Bo phat hien diem dac trung: GFTT
+[WARN] Extrinsic xoay Camera->IMU dang la IDENTITY (truc quang hoc z = truc z IMU). Neu camera nhin ve phia truoc, dung --cam-imu-preset forward_flu hoac --extrinsic-rpy tu Kalibr.
+[STEP 4/4] Khoi dong Dashboard truc quan hoa 3D thoi gian thuc...
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+[VIO 6-DoF] Pos:[+0.00, +0.00, -0.00] m | RPY:[ +1.1*,  +3.3*, +59.0*] | Target:N/A | 3D Map:  232 pts | FPS: 7.6 | upd RGBD/MSCKF: 2016/29
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+[VIO 6-DoF] Pos:[+0.00, +0.00, +0.00] m | RPY:[ +1.1*,  +3.3*, +59.0*] | Target:N/A | 3D Map:  232 pts | FPS: 6.2 | upd RGBD/MSCKF: 4373/47
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
+/home/isilab/VIO/vio_system/msckf.py:182: RuntimeWarning: invalid value encountered in less_equal
+  ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
