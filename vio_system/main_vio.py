@@ -56,20 +56,41 @@ def save_trajectory_csv(filename: str, trajectory: np.ndarray):
     print(f"[VIO_EXPORT] Saved {len(trajectory)} trajectory points to: {filename}")
 
 
+# Xoay ngoại tham Camera(quang học: x phải, y xuống, z trước) -> IMU, p_I = R_ci * p_C + p_ci
+CAM_IMU_ROTATION_PRESETS = {
+    # Giữ hành vi cũ: trục camera trùng trục IMU (chỉ đúng nếu camera nhìn THẲNG LÊN so với IMU)
+    "identity": np.eye(3),
+    # Camera nhìn về trước, IMU đặt phẳng hệ FLU (x trước, y trái, z lên) - kiểu lắp UAV phổ biến
+    "forward_flu": np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]),
+    # Camera nhìn về trước, IMU hệ FRD (x trước, y phải, z xuống) - chuẩn PX4/NED
+    "forward_frd": np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+}
+
+
+def resolve_cam_imu_rotation(preset: str = "identity", rpy_deg=None) -> np.ndarray:
+    """Ma trận R_ci từ preset hoặc góc (roll, pitch, yaw) độ - ưu tiên góc hiệu chuẩn (Kalibr)."""
+    if rpy_deg is not None:
+        from vio_system.msckf import R as _Rot
+        return _Rot.from_euler('xyz', np.asarray(rpy_deg, dtype=np.float64), degrees=True).as_matrix()
+    return CAM_IMU_ROTATION_PRESETS[preset].copy()
+
+
 def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 115200, max_features: int = 120,
                      openni2_dir: str = None, min_depth: float = 0.5, max_depth: float = 3.5,
                      extrinsic_x: float = 0.08, extrinsic_y: float = 0.0, extrinsic_z: float = 0.0,
                      voxel_size: float = 0.04, allow_webcam: bool = True, mode: str = "auto",
-                     headless: bool = False, web: bool = True, web_port: int = 8080):
+                     headless: bool = False, web: bool = True, web_port: int = 8080,
+                     imu_source: str = "auto", detector: str = "gftt", detector_model: str = None,
+                     cam_imu_preset: str = "identity", extrinsic_rpy=None, intrinsics=None):
     print("=" * 70)
     print("   ISILAB - HE THONG DINH VI QUAN TINH THI GIAC VIO (MSCKF)")
-    print(f"   Che do Camera: {mode.upper()} | IMU: ESP32-C6 [PX4_EKF]")
+    print(f"   Che do Camera: {mode.upper()} | IMU: ESP32-C6 Xsens MTi-3 (nguon: {imu_source})")
     print(f"   Cau hinh Extrinsic: Lech truc X = {extrinsic_x:+.3f} m (Y={extrinsic_y:+.3f}, Z={extrinsic_z:+.3f})")
     print("=" * 70)
 
     # 1. Khởi tạo IMU Stream
     print(f"[STEP 1/4] Khoi tao bo thu nhan IMU (Baudrate {baudrate})...")
-    imu = ImuStream(port=port, baudrate=baudrate)
+    imu = ImuStream(port=port, baudrate=baudrate, source=imu_source)
     imu.start()
 
     # 2. Khởi tạo Camera RGB-D (Asus Xtion Pro hoặc OpenCV + AI Depth)
@@ -77,17 +98,30 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
     camera = XtionRgbdCamera(camera_id=camera_id, openni2_dir=openni2_dir, min_depth=min_depth, max_depth=max_depth,
                              allow_webcam=allow_webcam, mode=mode)
     camera.start()
+    if intrinsics is not None:
+        camera.set_intrinsics(*intrinsics)
+    if not camera.depth_is_metric:
+        print("[WARN] Do sau tu MiDaS la do sau TUONG DOI: tat cap nhat metric RGB-D trong bo loc. "
+              "Thang do vi tri chi dung khi co IMU that.")
     cam_name = "OpenCV (AI-Depth)" if camera.backend_mode == "UVC_OPENCV" else "Asus Xtion Pro"
     print(f"[INFO] Camera san sang: {camera.width}x{camera.height} | Backend: {camera.backend_mode} ({cam_name})")
 
     # 3. Khởi tạo KLT Tracker & MSCKF Core với Extrinsics dọc theo trục X
     print("[STEP 3/4] Khoi tao KLT Feature Tracker & Bo loc MSCKF...")
-    tracker = FeatureTracker(max_features=max_features, grid_rows=4, grid_cols=6)
+    tracker = FeatureTracker(max_features=max_features, grid_rows=4, grid_cols=6,
+                             detector=detector, detector_model=detector_model)
+    print(f"[INFO] Bo phat hien diem dac trung: {tracker.detector_name.upper()}")
+    R_ci = resolve_cam_imu_rotation(cam_imu_preset, extrinsic_rpy)
+    if extrinsic_rpy is None and cam_imu_preset == "identity" and port not in ("none", "no_imu", "pure_vo"):
+        print("[WARN] Extrinsic xoay Camera->IMU dang la IDENTITY (truc quang hoc z = truc z IMU). "
+              "Neu camera nhin ve phia truoc, dung --cam-imu-preset forward_flu hoac --extrinsic-rpy tu Kalibr.")
     msckf = MSCKF(
         max_window_size=8,
         fx=camera.fx, fy=camera.fy, cx=camera.cx, cy=camera.cy,
         extrinsic_p=np.array([extrinsic_x, extrinsic_y, extrinsic_z], dtype=np.float64),
-        voxel_size=voxel_size
+        extrinsic_R=R_ci,
+        voxel_size=voxel_size, min_depth=min_depth, max_depth=max_depth,
+        depth_is_metric=camera.depth_is_metric
     )
     
     # 4. Khởi tạo Visualizer Dashboard & Môi trường hiển thị
@@ -164,7 +198,10 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
                 cv2.putText(frame, "STANDBY - WAITING FOR XTION INPUT", (110, 240),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
             
-            cur_time = time.time()
+            # Ưu tiên timestamp phần cứng của camera (OpenNI2) đã ánh xạ sang đồng hồ host
+            cur_time = camera.last_timestamp if camera.last_timestamp is not None else time.time()
+            if cur_time <= last_frame_time:
+                cur_time = last_frame_time + 1e-3
             dt_frame = cur_time - last_frame_time
             if dt_frame > 0:
                 fps = 0.9 * fps + 0.1 * (1.0 / dt_frame)
@@ -172,14 +209,16 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
             latest_sample = imu.get_latest()
             has_real_imu = (latest_sample is not None and latest_sample.tag not in ["NO_IMU", "SIM_IMU", "DISCONNECTED", "STANDBY"])
 
-            # --- BƯỚC 1: TRUYỀN LAN TRẠNG THÁI TỪ IMU (KÈM GÓC RPY PX4_EKF) ---
+            # --- BƯỚC 1: TRUYỀN LAN TRẠNG THÁI TỪ IMU (KÈM GÓC RPY XSENS LÀM PHÉP ĐO HƯỚNG) ---
             if has_real_imu:
                 imu_samples = imu.get_between(last_frame_time, cur_time)
-                if imu_samples:
-                    for s in imu_samples:
-                        msckf.propagate_imu(s.accel, s.gyro, s.timestamp, rpy_deg=s.rpy_deg)
-                elif latest_sample:
-                    msckf.propagate_imu(latest_sample.accel, latest_sample.gyro, cur_time, rpy_deg=latest_sample.rpy_deg)
+                for s in imu_samples:
+                    msckf.propagate_imu(s.accel, s.gyro, s.timestamp, rpy_deg=s.rpy_deg)
+                # Đưa trạng thái tới ĐÚNG thời điểm khung hình (giữ mẫu gần nhất - zero-order hold),
+                # nếu không clone camera sẽ mang tư thế trễ tới 50 ms (IMU 20 Hz).
+                last_s = imu_samples[-1] if imu_samples else latest_sample
+                if last_s is not None:
+                    msckf.propagate_imu(last_s.accel, last_s.gyro, cur_time)
 
             last_frame_time = cur_time
 
@@ -196,12 +235,12 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
             # 4.2 Cập nhật trực tiếp Metric Depth từ cảm biến Asus Xtion Pro
             msckf.update_rgbd_features(current_pts, depth_meters, cur_time)
 
-            # 4.3 Cập nhật các vệt điểm vừa mất dấu bằng giải nghiệm SVD
+            # 4.3 Cập nhật MSCKF multi-state (tam giác hoá + chiếu nullspace) cho các vệt vừa mất dấu
             if lost_tracks:
                 try:
                     msckf.update_lost_tracks(lost_tracks)
-                except Exception:
-                    pass
+                except np.linalg.LinAlgError as e:
+                    print(f"[MSCKF] [WARN] Bo qua cap nhat lost-tracks: {e}")
 
             # 4.4 Tích lũy đám mây điểm 3D toàn cục (Global Voxel Map) khi di chuyển
             msckf.accumulate_dense_map(depth_meters, step=20)
@@ -235,7 +274,8 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
                 tar_log = f"Target:[{target_3d[0]:+.2f}, {target_3d[1]:+.2f}, {target_3d[2]:+.2f}]m (d={target_3d[3]:.2f}m)" if target_3d else "Target:N/A"
                 print(f"[{mode_str} 6-DoF] Pos:[{pose_6dof['x']:+5.2f}, {pose_6dof['y']:+5.2f}, {pose_6dof['z']:+5.2f}] m | "
                       f"RPY:[{pose_6dof['roll']:+5.1f}*, {pose_6dof['pitch']:+5.1f}*, {pose_6dof['yaw']:+5.1f}*] | "
-                      f"{tar_log} | 3D Map: {len(point_cloud):4d} pts | FPS: {fps:.1f}")
+                      f"{tar_log} | 3D Map: {len(point_cloud):4d} pts | FPS: {fps:.1f} | "
+                      f"upd RGBD/MSCKF: {msckf.stats['rgbd_used']}/{msckf.stats['msckf_used']}")
 
             # --- BƯỚC 6: TRUYỀN DỮ LIỆU ĐẾN WEB STREAMER & HIỂN THỊ CỬA SỔ ---
             if web_streamer is not None:
@@ -298,9 +338,7 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
                     save_trajectory_csv("vio_trajectory_6dof.csv", trajectory)
                 elif key == ord('c') or key == ord('C'):
                     # Xóa sạch dữ liệu đám mây điểm để cân chỉnh lại
-                    msckf.point_cloud.clear()
-                    msckf.global_map.clear()
-                    msckf.trajectory = [msckf.p_wi.copy()]
+                    msckf.clear_map()
                     print("[INFO] Da xoa sach ban do 3D va reset quy dao.")
             else:
                 # Không có X11 GUI, dừng 2ms để nhường CPU
@@ -334,6 +372,36 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
         print("[CLEANUP] He thong VIO da dung an toan.")
 
 
+def _float_list(n):
+    def parse(text):
+        vals = [float(x) for x in text.replace(' ', '').split(',')]
+        if len(vals) != n:
+            raise argparse.ArgumentTypeError(f"Can {n} gia tri, cach nhau dau phay")
+        return vals
+    return parse
+
+
+def add_vio_upgrade_args(parser):
+    """Tham số dòng lệnh dùng chung cho main_vio.py và run_vio.py."""
+    parser.add_argument("--imu-source", type=str, default="auto", choices=["auto", "xsens", "px4_ekf"],
+                        help="Goi IMU cho VIO: 'xsens' (6 truc Xsens thuan), 'px4_ekf' (tron Xsens+MPU), 'auto' (uu tien Xsens)")
+    parser.add_argument("--detector", type=str, default="gftt", choices=["gftt", "xfeat", "auto"],
+                        help="Bo phat hien diem: 'gftt' (Shi-Tomasi VINS-Mono), 'xfeat' (ONNX hoc sau), 'auto'")
+    parser.add_argument("--detector-model", type=str, default=None,
+                        help="Duong dan file ONNX (mac dinh models/xfeat_detector_320x224.onnx)")
+    parser.add_argument("--cam-imu-preset", type=str, default="identity", choices=sorted(CAM_IMU_ROTATION_PRESETS),
+                        help="Xoay ngoai tham Camera->IMU (mac dinh identity = hanh vi cu)")
+    parser.add_argument("--extrinsic-rpy", type=_float_list(3), default=None,
+                        help="Xoay Camera->IMU 'roll,pitch,yaw' (do) tu hieu chuan Kalibr, ghi de preset")
+    parser.add_argument("--intrinsics", type=_float_list(4), default=None,
+                        help="Thong so noi camera da hieu chuan 'fx,fy,cx,cy'")
+
+
+def vio_upgrade_kwargs(args):
+    return dict(imu_source=args.imu_source, detector=args.detector, detector_model=args.detector_model,
+                cam_imu_preset=args.cam_imu_preset, extrinsic_rpy=args.extrinsic_rpy, intrinsics=args.intrinsics)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="ISILAB VIO System - Asus Xtion Pro RGB-D MSCKF")
     parser.add_argument("--camera", type=int, default=0, help="Camera device index (default: 0)")
@@ -351,6 +419,7 @@ if __name__ == '__main__':
     parser.add_argument("--headless", action="store_true", default=False, help="Chay che do headless khong can cua so X11 (phien SSH)")
     parser.add_argument("--no-web", action="store_true", default=False, help="Tat che do phat live web stream")
     parser.add_argument("--web-port", type=int, default=8080, help="Port phat web stream (default: 8080)")
+    add_vio_upgrade_args(parser)
     args = parser.parse_args()
 
     run_vio_pipeline(camera_id=args.camera, port=args.port, baudrate=args.baud,
@@ -358,5 +427,6 @@ if __name__ == '__main__':
                      min_depth=args.min_depth, max_depth=args.max_depth,
                      extrinsic_x=args.extrinsic_x, extrinsic_y=args.extrinsic_y, extrinsic_z=args.extrinsic_z,
                      voxel_size=args.voxel_size, allow_webcam=args.allow_webcam,
-                     headless=args.headless, web=(not args.no_web), web_port=args.web_port)
+                     headless=args.headless, web=(not args.no_web), web_port=args.web_port,
+                     **vio_upgrade_kwargs(args))
 

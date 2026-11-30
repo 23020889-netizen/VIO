@@ -51,7 +51,17 @@ class ImuSample:
 
 
 class ImuStream:
-    def __init__(self, port: Optional[str] = None, baudrate: int = 115200, max_buffer_size: int = 1000):
+    # Nguồn dữ liệu quán tính cho VIO:
+    #   "xsens"   : gói [Xsens] - 6 trục Xsens MTi-3 thuần (khuyến nghị cho MSCKF: nhiễu/bias đồng nhất)
+    #   "px4_ekf" : gói [PX4_EKF] - trộn 85% Xsens + 15% MPU-6050 (hành vi cũ)
+    #   "auto"    : ưu tiên Xsens, tự rơi về PX4_EKF nếu sau 1.5 s không thấy gói Xsens
+    SOURCE_TAGS = {"xsens": "Xsens", "px4_ekf": "PX4_EKF"}
+
+    def __init__(self, port: Optional[str] = None, baudrate: int = 115200, max_buffer_size: int = 1000,
+                 source: str = "auto"):
+        self.source = source.lower()
+        if self.source not in ("auto", "xsens", "px4_ekf"):
+            raise ValueError(f"IMU source khong hop le: {source}")
         self.port = port
         self.baudrate = baudrate
         self.max_buffer_size = max_buffer_size
@@ -63,6 +73,10 @@ class ImuStream:
         self.serial_conn: Optional[serial.Serial] = None
         self.is_connected = False
         self.is_simulated = False
+        self.dropped_bytes = 0
+        self.accel_scale: Optional[float] = None   # Khoá đơn vị gia tốc một lần (g hoặc m/s^2)
+        self._unit_probe: List[float] = []
+        self.active_tag: Optional[str] = None
         
         # Regex khớp định dạng: [PX4_EKF] R: -9.2° P: -9.1° Y: -80.3° | Acc:[ -0.11, -0.03,  0.95] | Gyr:[ -0.7,  0.2,  0.0]
         self.regex = re.compile(
@@ -92,12 +106,24 @@ class ImuStream:
         if not usb_ports:
             return None
 
-        # Ưu tiên các cổng có định danh ESP32, JTAG, CH340, CP210x, FTDI
-        for p in usb_ports:
-            desc = (p.description or "").lower()
-            if any(k in desc for k in ["jtag", "esp", "ch340", "cp210", "ftdi", "uart", "usb"]):
+        # Trên Linux/Jetson Nano: /dev/ttyS* và /dev/ttyTHS* là UART on-board (console / header 40 chân),
+        # KHÔNG phải ESP32. Bản cũ chọn nhầm /dev/ttyS0 -> mở "thành công" nhưng không có dữ liệu.
+        def _is_onboard_uart(dev: str) -> bool:
+            return dev.startswith("/dev/ttyS") or dev.startswith("/dev/ttyTHS") or dev.startswith("/dev/ttyAMA")
+
+        candidates = [p for p in usb_ports if not _is_onboard_uart(p.device or "")]
+        # Ưu tiên cổng có VID/PID USB thật (ESP32-C6 USB-JTAG 303A, CH340 1A86, CP210x 10C4, FTDI 0403)
+        for p in candidates:
+            if getattr(p, "vid", None) in (0x303A, 0x1A86, 0x10C4, 0x0403):
                 return p.device
-        return usb_ports[0].device
+        for p in candidates:
+            desc = (p.description or "").lower()
+            if any(k in desc for k in ["jtag", "esp", "ch340", "cp210", "ftdi", "usb"]) or getattr(p, "vid", None):
+                return p.device
+        for p in candidates:
+            if (p.device or "").startswith(("/dev/ttyACM", "/dev/ttyUSB", "COM")):
+                return p.device
+        return None
 
     def start(self):
         """Khởi động luồng đọc Serial nền."""
@@ -162,18 +188,23 @@ class ImuStream:
     def _worker_loop(self):
         """Vòng lặp đọc Serial hoặc sinh dữ liệu giả lập."""
         deg2rad = np.pi / 180.0
-        seen_px4_ekf = False
+        seen_tags = {}
+        first_rx = None
         
         if self.is_connected and self.serial_conn:
             while self.is_running:
                 try:
-                    # Ngăn chặn trễ bộ đệm Serial (Buffer Latency):
-                    # Nếu bộ đệm tích tụ >512 bytes do in nhiều dòng ([MPU6050], [Xsens], [PX4_PID]),
-                    # xả sạch tức thì bằng reset_input_buffer() để chỉ đón dòng mới nhất (0ms latency)!
-                    if self.serial_conn.in_waiting > 512:
+                    # KHÔNG xả buffer ở mức 512 byte như bản cũ: mỗi chu kỳ 50 ms firmware in ~600 byte
+                    # (MPU6050 + Xsens + PX4_EKF + ESC_QUAD) nên reset_input_buffer() vứt bỏ mẫu IMU
+                    # thường xuyên (lỗ hổng tích phân) và cắt đôi dòng. Chỉ xả khi tồn đọng thật sự lớn
+                    # (> ~0.5 s dữ liệu) - trường hợp luồng chính bị treo.
+                    waiting = self.serial_conn.in_waiting
+                    if waiting > 8192:
                         self.serial_conn.reset_input_buffer()
+                        self.dropped_bytes += waiting
 
                     line_bytes = self.serial_conn.readline()
+                    t_rx = time.time()
                     if not line_bytes:
                         continue
                     line = line_bytes.decode('utf-8', errors='ignore').strip()
@@ -185,30 +216,34 @@ class ImuStream:
                     if parsed:
                         tag, r_deg, p_deg, y_deg, ax, ay, az, gx_deg, gy_deg, gz_deg = parsed
                         
-                        if tag == "PX4_EKF" and not seen_px4_ekf:
-                            seen_px4_ekf = True
-                            print(f"[IMU_STREAM] >>> DA KHOA DONG BO THANH CONG GOI PX4_EKF: R={r_deg:+.1f}*, P={p_deg:+.1f}*, Y={y_deg:+.1f}*")
-                        elif tag == "PX4_EKF":
-                            seen_px4_ekf = True
+                        if tag in ("PX4_EKF", "Xsens") and tag not in seen_tags:
+                            seen_tags[tag] = t_rx
+                            print(f"[IMU_STREAM] >>> Nhan goi {tag}: R={r_deg:+.1f}*, P={p_deg:+.1f}*, Y={y_deg:+.1f}*")
+                        if first_rx is None:
+                            first_rx = t_rx
 
-                        # Ưu tiên tuyệt đối PX4_EKF, nếu chưa nhận được PX4_EKF thì nhận tạm các gói khác để không bị mất kết nối
-                        if tag == "PX4_EKF" or not seen_px4_ekf:
-                            # Chuẩn hóa đơn vị gia tốc: nếu gửi theo g (~1.0) thì nhân 9.80665 m/s^2
-                            acc_norm = np.linalg.norm([ax, ay, az])
-                            if 0.5 < acc_norm < 2.0:
-                                ax *= 9.80665
-                                ay *= 9.80665
-                                az *= 9.80665
+                        wanted = self._select_tag(seen_tags, t_rx - first_rx)
+                        if wanted is not None and tag != wanted:
+                            continue
+                        if wanted is None and tag not in ("PX4_EKF", "Xsens", "MPU6050"):
+                            continue
+                        if self.active_tag != tag:
+                            self.active_tag = tag
+                            print(f"[IMU_STREAM] Nguon IMU cho VIO: [{tag}]")
 
-                            sample = ImuSample(
-                                timestamp=time.time(),
-                                accel=np.array([ax, ay, az], dtype=np.float64),
-                                gyro=np.array([gx_deg * deg2rad, gy_deg * deg2rad, gz_deg * deg2rad], dtype=np.float64),
-                                rpy_deg=np.array([r_deg, p_deg, y_deg], dtype=np.float64),
-                                tag=tag
-                            )
-                            with self.lock:
-                                self.samples.append(sample)
+                        acc = np.array([ax, ay, az], dtype=np.float64)
+                        scale = self._accel_scale(acc)
+                        if scale is None:
+                            continue
+                        sample = ImuSample(
+                            timestamp=t_rx,
+                            accel=acc * scale,
+                            gyro=np.array([gx_deg * deg2rad, gy_deg * deg2rad, gz_deg * deg2rad], dtype=np.float64),
+                            rpy_deg=np.array([r_deg, p_deg, y_deg], dtype=np.float64),
+                            tag="PX4_EKF" if tag == "PX4_EKF" else tag
+                        )
+                        with self.lock:
+                            self.samples.append(sample)
                 except Exception:
                     time.sleep(0.002)
         else:
@@ -226,6 +261,35 @@ class ImuStream:
                     self.samples.append(sample)
                 time.sleep(0.01)  # 100 Hz
 
+    def _select_tag(self, seen_tags: dict, elapsed: float) -> Optional[str]:
+        """Chọn gói dữ liệu dùng cho VIO theo cấu hình `source`."""
+        if self.source == "xsens":
+            return "Xsens"
+        if self.source == "px4_ekf":
+            return "PX4_EKF"
+        if "Xsens" in seen_tags:
+            return "Xsens"
+        return "PX4_EKF" if elapsed > 1.5 else "__wait__"
+
+    def _accel_scale(self, acc: np.ndarray) -> Optional[float]:
+        """
+        Xác định đơn vị gia tốc MỘT LẦN từ 20 mẫu đầu (trung vị |a|):
+        ~1.0 -> đơn vị g (x9.80665), ~9.8 -> m/s^2 (x1).
+        Bản cũ quyết định theo TỪNG mẫu (0.5 < |a| < 2.0 -> nhân g): firmware đã gửi m/s^2, nên
+        khi rơi/ hạ độ cao nhanh (|a| ~ 0.5..2 m/s^2) mẫu bị nhân 9.8 -> gia tốc giả ~10-20 m/s^2.
+        """
+        if self.accel_scale is not None:
+            return self.accel_scale
+        n = float(np.linalg.norm(acc))
+        if n > 0.05:
+            self._unit_probe.append(n)
+        if len(self._unit_probe) < 20:
+            return None
+        med = float(np.median(self._unit_probe))
+        self.accel_scale = 9.80665 if med < 3.0 else 1.0
+        print(f"[IMU_STREAM] Don vi gia toc: {'g' if self.accel_scale > 1 else 'm/s^2'} (|a| trung vi = {med:.2f})")
+        return self.accel_scale
+
     def _has_recent_ekf(self) -> bool:
         with self.lock:
             if not self.samples:
@@ -239,8 +303,9 @@ class ImuStream:
             return self.samples[-1]
 
     def get_between(self, t_start: float, t_end: float) -> List[ImuSample]:
+        """Mẫu trong khoảng nửa mở (t_start, t_end] - tránh tích phân trùng mẫu ở biên khung hình."""
         with self.lock:
-            return [s for s in self.samples if t_start <= s.timestamp <= t_end]
+            return [s for s in self.samples if t_start < s.timestamp <= t_end]
 
     def stop(self):
         self.is_running = False

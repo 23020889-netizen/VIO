@@ -9,7 +9,7 @@ import os
 # Đảm bảo đường dẫn import chính xác
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from vio_system.main_vio import run_vio_pipeline
+from vio_system.main_vio import run_vio_pipeline, add_vio_upgrade_args, vio_upgrade_kwargs
 import argparse
 
 if __name__ == '__main__':
@@ -32,6 +32,7 @@ if __name__ == '__main__':
     parser.add_argument("--no-web", action="store_true", default=False, help="Tat che do phat live web stream")
     parser.add_argument("--web-port", type=int, default=8080, help="Port phat web stream (default: 8080)")
     parser.add_argument("--no-imu", action="store_true", default=False, help="Chay o che do Pure RGB-D Visual Odometry (khong dung IMU)")
+    add_vio_upgrade_args(parser)
     args = parser.parse_args()
 
     port_to_use = "none" if args.no_imu else args.port
@@ -41,4 +42,5 @@ if __name__ == '__main__':
                      min_depth=args.min_depth, max_depth=args.max_depth,
                      extrinsic_x=args.extrinsic_x, extrinsic_y=args.extrinsic_y, extrinsic_z=args.extrinsic_z,
                      voxel_size=args.voxel_size, allow_webcam=args.allow_webcam, mode=args.mode,
-                     headless=args.headless, web=(not args.no_web), web_port=args.web_port)
+                     headless=args.headless, web=(not args.no_web), web_port=args.web_port,
+                     **vio_upgrade_kwargs(args))

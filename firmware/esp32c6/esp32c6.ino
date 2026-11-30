@@ -36,7 +36,10 @@ void loop() {
     if (nowMs - lastPrintMs >= PRINT_INTERVAL_MS) {
         lastPrintMs = nowMs;
 
-        if (xsensData.has_orientation || xsensData.has_accel || xsensData.has_gyro) {
+        // Chỉ in khi gói Xbus còn mới (< 300 ms): nếu UART1 mất kết nối, struct giữ giá trị cũ
+        // và VIO sẽ tích phân dữ liệu "đóng băng" như thể cảm biến vẫn hoạt động.
+        bool xsens_fresh = (nowMs - xsensData.last_packet_ms) < 300;
+        if (xsens_fresh && (xsensData.has_orientation || xsensData.has_accel || xsensData.has_gyro)) {
             Serial.printf("[Xsens] R:%6.2f P:%6.2f Y:%6.2f | Acc:[%6.3f,%6.3f,%6.3f] | Gyr:[%6.2f,%6.2f,%6.2f]\n",
                           xsensData.roll, xsensData.pitch, xsensData.yaw,
                           xsensData.ax,   xsensData.ay,    xsensData.az,
