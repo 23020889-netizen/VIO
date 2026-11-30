@@ -81,7 +81,9 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
                      voxel_size: float = 0.04, allow_webcam: bool = True, mode: str = "auto",
                      headless: bool = False, web: bool = True, web_port: int = 8080,
                      imu_source: str = "auto", detector: str = "gftt", detector_model: str = None,
-                     cam_imu_preset: str = "identity", extrinsic_rpy=None, intrinsics=None):
+                     cam_imu_preset: str = "identity", extrinsic_rpy=None, intrinsics=None,
+                     resolution: str = "vga", threaded_camera: bool = False, profile: bool = False,
+                     fast_klt: bool = False, map_step: int = 20):
     print("=" * 70)
     print("   ISILAB - HE THONG DINH VI QUAN TINH THI GIAC VIO (MSCKF)")
     print(f"   Che do Camera: {mode.upper()} | IMU: ESP32-C6 Xsens MTi-3 (nguon: {imu_source})")
@@ -96,7 +98,8 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
     # 2. Khởi tạo Camera RGB-D (Asus Xtion Pro hoặc OpenCV + AI Depth)
     print(f"[STEP 2/4] Khoi tao Camera RGB-D (ID {camera_id}, Mode '{mode}')...")
     camera = XtionRgbdCamera(camera_id=camera_id, openni2_dir=openni2_dir, min_depth=min_depth, max_depth=max_depth,
-                             allow_webcam=allow_webcam, mode=mode)
+                             allow_webcam=allow_webcam, mode=mode, resolution=resolution,
+                             threaded=threaded_camera, make_depth_vis=(not headless) or web)
     camera.start()
     if intrinsics is not None:
         camera.set_intrinsics(*intrinsics)
@@ -108,8 +111,15 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
 
     # 3. Khởi tạo KLT Tracker & MSCKF Core với Extrinsics dọc theo trục X
     print("[STEP 3/4] Khoi tao KLT Feature Tracker & Bo loc MSCKF...")
+    min_dist = 20 if camera.width >= 640 else 10
+    klt_kwargs = dict(lk_win=15, lk_levels=2, fb_check=False, redetect_ratio=0.7, detect_every=10) if fast_klt else {}
+    if camera.width < 640:
+        klt_kwargs.setdefault("lk_win", 15)
+        klt_kwargs.setdefault("lk_levels", 2)
     tracker = FeatureTracker(max_features=max_features, grid_rows=4, grid_cols=6,
-                             detector=detector, detector_model=detector_model)
+                             detector=detector, detector_model=detector_model, min_distance=min_dist, **klt_kwargs)
+    if klt_kwargs:
+        print(f"[INFO] KLT toi uu Jetson: {klt_kwargs}")
     print(f"[INFO] Bo phat hien diem dac trung: {tracker.detector_name.upper()}")
     R_ci = resolve_cam_imu_rotation(cam_imu_preset, extrinsic_rpy)
     if extrinsic_rpy is None and cam_imu_preset == "identity" and port not in ("none", "no_imu", "pure_vo"):
@@ -187,14 +197,22 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
     last_frame_time = time.time()
     fps = 30.0
     frame_count = 0
+    # Thống kê thời gian từng công đoạn (ms, cộng dồn rồi in trung bình mỗi 30 khung)
+    stage_ms = {}
+    def _tick(name, t0):
+        t1 = time.perf_counter()
+        stage_ms[name] = stage_ms.get(name, 0.0) + (t1 - t0) * 1000.0
+        return t1
 
     try:
         while True:
+            t_prof = time.perf_counter()
             ret, frame, depth_meters, depth_vis = camera.read()
+            t_prof = _tick("cam_read", t_prof)
             if not ret or frame is None:
-                frame = np.zeros((480, 640, 3), dtype=np.uint8)
-                depth_meters = np.zeros((480, 640), dtype=np.float32)
-                depth_vis = np.zeros((480, 640, 3), dtype=np.uint8)
+                frame = np.zeros((camera.height, camera.width, 3), dtype=np.uint8)
+                depth_meters = np.zeros((camera.height, camera.width), dtype=np.float32)
+                depth_vis = np.zeros((camera.height, camera.width, 3), dtype=np.uint8)
                 cv2.putText(frame, "STANDBY - WAITING FOR XTION INPUT", (110, 240),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
             
@@ -224,9 +242,11 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
 
             # --- BƯỚC 2: STATE AUGMENTATION (TƯ THẾ CAMERA KHUNG HÌNH MỚI) ---
             msckf.augment_camera_state(cur_time)
+            t_prof = _tick("imu+aug", t_prof)
 
             # --- BƯỚC 3: THEO DÕI ĐẶC TRƯNG THỊ GIÁC (KLT TRACKING) ---
             current_pts, lost_tracks = tracker.track(frame)
+            t_prof = _tick("track", t_prof)
 
             # --- BƯỚC 4: CẬP NHẬT ĐO ĐẠC RGB-D & MSCKF (NULLSPACE PROJECTION) ---
             # 4.1 Cập nhật Visual Odometry RGB-D & Khóa trạng thái đứng yên (Visual ZUPT)
@@ -242,8 +262,10 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
                 except np.linalg.LinAlgError as e:
                     print(f"[MSCKF] [WARN] Bo qua cap nhat lost-tracks: {e}")
 
+            t_prof = _tick("filter", t_prof)
             # 4.4 Tích lũy đám mây điểm 3D toàn cục (Global Voxel Map) khi di chuyển
-            msckf.accumulate_dense_map(depth_meters, step=20)
+            msckf.accumulate_dense_map(depth_meters, step=map_step)
+            t_prof = _tick("map", t_prof)
 
             # Vẽ các điểm đặc trưng KLT lên khung hình camera
             for fid, (px, py) in current_pts.items():
@@ -276,7 +298,14 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
                       f"RPY:[{pose_6dof['roll']:+5.1f}*, {pose_6dof['pitch']:+5.1f}*, {pose_6dof['yaw']:+5.1f}*] | "
                       f"{tar_log} | 3D Map: {len(point_cloud):4d} pts | FPS: {fps:.1f} | "
                       f"upd RGBD/MSCKF: {msckf.stats['rgbd_used']}/{msckf.stats['msckf_used']}")
+                if profile:
+                    tot = sum(stage_ms.values())
+                    parts = " ".join(f"{k}={v / 30.0:.1f}" for k, v in stage_ms.items())
+                    print(f"   [PROFILE ms/khung] {parts} | tong={tot / 30.0:.1f} (~{30000.0 / max(tot, 1e-3):.1f} FPS) | "
+                          f"feat={len(current_pts)} | cam_drop={getattr(camera, 'frames_dropped', 0)}")
+                stage_ms.clear()
 
+            t_prof = _tick("pose+log", t_prof)
             # --- BƯỚC 6: TRUYỀN DỮ LIỆU ĐẾN WEB STREAMER & HIỂN THỊ CỬA SỔ ---
             if web_streamer is not None:
                 # Cập nhật trực tiếp khung hình Camera RGB (đã có điểm đặc trưng KLT) và Xtion Depth
@@ -340,9 +369,8 @@ def run_vio_pipeline(camera_id: int = 0, port: str = None, baudrate: int = 11520
                     # Xóa sạch dữ liệu đám mây điểm để cân chỉnh lại
                     msckf.clear_map()
                     print("[INFO] Da xoa sach ban do 3D va reset quy dao.")
-            else:
-                # Không có X11 GUI, dừng 2ms để nhường CPU
-                time.sleep(0.002)
+            # Headless: không sleep - camera.read() đã chặn chờ khung mới (bản cũ mất 2 ms/khung)
+            _tick("output", t_prof)
 
     except KeyboardInterrupt:
         print("\n[INFO] Nhan tin hieu ngat tu ban phim (Ctrl+C).")
@@ -394,12 +422,28 @@ def add_vio_upgrade_args(parser):
     parser.add_argument("--extrinsic-rpy", type=_float_list(3), default=None,
                         help="Xoay Camera->IMU 'roll,pitch,yaw' (do) tu hieu chuan Kalibr, ghi de preset")
     parser.add_argument("--intrinsics", type=_float_list(4), default=None,
-                        help="Thong so noi camera da hieu chuan 'fx,fy,cx,cy'")
+                        help="Thong so noi camera da hieu chuan 'fx,fy,cx,cy' (theo do phan giai dang dung)")
+    parser.add_argument("--resolution", type=str, default="vga", choices=["vga", "qvga"],
+                        help="Do phan giai Xtion: vga 640x480 (mac dinh) hoac qvga 320x240 (nhanh ~4x front-end)")
+    parser.add_argument("--threaded-camera", action="store_true", default=False,
+                        help="Doc camera o luong rieng (chong cheo I/O USB voi xu ly)")
+    parser.add_argument("--fast-klt", action="store_true", default=False,
+                        help="KLT nhe: cua so 15, 2 tang, bo kiem tra nguoc, phat hien lai khi < 70%% diem")
+    parser.add_argument("--map-step", type=int, default=20, help="Buoc lay mau ban do 3D (px)")
+    parser.add_argument("--profile", action="store_true", default=False,
+                        help="In thoi gian tung cong doan moi 30 khung")
+    parser.add_argument("--jetson", action="store_true", default=False,
+                        help="Cau hinh toi uu Jetson Nano: --threaded-camera --fast-klt, features 120, headless khuyen dung")
 
 
 def vio_upgrade_kwargs(args):
+    jetson = getattr(args, "jetson", False)
+    if jetson and getattr(args, "features", 0) > 120:
+        args.features = 120
     return dict(imu_source=args.imu_source, detector=args.detector, detector_model=args.detector_model,
-                cam_imu_preset=args.cam_imu_preset, extrinsic_rpy=args.extrinsic_rpy, intrinsics=args.intrinsics)
+                cam_imu_preset=args.cam_imu_preset, extrinsic_rpy=args.extrinsic_rpy, intrinsics=args.intrinsics,
+                resolution=args.resolution, threaded_camera=args.threaded_camera or jetson,
+                fast_klt=args.fast_klt or jetson, profile=args.profile, map_step=args.map_step)
 
 
 if __name__ == '__main__':
@@ -422,11 +466,12 @@ if __name__ == '__main__':
     add_vio_upgrade_args(parser)
     args = parser.parse_args()
 
+    upg = vio_upgrade_kwargs(args)  # phai goi truoc: --jetson co the giam args.features
     run_vio_pipeline(camera_id=args.camera, port=args.port, baudrate=args.baud,
                      max_features=args.features, openni2_dir=args.openni2_dir,
                      min_depth=args.min_depth, max_depth=args.max_depth,
                      extrinsic_x=args.extrinsic_x, extrinsic_y=args.extrinsic_y, extrinsic_z=args.extrinsic_z,
                      voxel_size=args.voxel_size, allow_webcam=args.allow_webcam,
                      headless=args.headless, web=(not args.no_web), web_port=args.web_port,
-                     **vio_upgrade_kwargs(args))
+                     **upg)
 

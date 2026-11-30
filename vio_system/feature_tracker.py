@@ -20,13 +20,24 @@ from typing import Dict, List, Tuple, Optional
 class FeatureTracker:
     def __init__(self, max_features: int = 200, grid_rows: int = 4, grid_cols: int = 5,
                  detector: str = "gftt", detector_model: Optional[str] = None,
-                 min_distance: int = 20, f_threshold: float = 1.0, max_track_len: int = 60):
+                 min_distance: int = 20, f_threshold: float = 1.0, max_track_len: int = 60,
+                 lk_win: int = 21, lk_levels: int = 3, fb_check: bool = True,
+                 redetect_ratio: float = 0.85, detect_every: int = 5):
+        """
+        Tham số hiệu năng (Jetson Nano: lk_win=15, lk_levels=2, fb_check=False, redetect_ratio=0.7):
+          fb_check       : KLT ngược để kiểm tra (x2 chi phí KLT). VINS-Mono gốc KHÔNG dùng, chỉ dựa F-RANSAC.
+          redetect_ratio : chỉ phát hiện điểm mới khi số điểm < ratio * max_features.
+          detect_every   : ngoài ra bổ sung định kỳ mỗi N khung.
+        """
         self.max_features = max_features
         self.grid_rows = grid_rows
         self.grid_cols = grid_cols
         self.min_distance = min_distance          # VINS-Mono MIN_DIST (30 px @752x480; 20 px @640x480)
         self.f_threshold = f_threshold            # VINS-Mono F_THRESHOLD (px)
         self.max_track_len = max_track_len
+        self.fb_check = fb_check
+        self.redetect_ratio = redetect_ratio
+        self.detect_every = max(1, int(detect_every))
 
         self.next_feature_id = 0
         self.prev_gray: Optional[np.ndarray] = None
@@ -42,8 +53,8 @@ class FeatureTracker:
         self.stats = {"fb_rejected": 0, "f_rejected": 0, "detected": 0}
 
         self.lk_params = dict(
-            winSize=(21, 21),
-            maxLevel=3,
+            winSize=(int(lk_win), int(lk_win)),
+            maxLevel=int(lk_levels),
             criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
         )
         self.subpix_criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
@@ -94,7 +105,7 @@ class FeatureTracker:
         good = status.reshape(-1) == 1
 
         # 2. Backward KLT (Forward-Backward consistency)
-        if np.any(good):
+        if self.fb_check and np.any(good):
             idx = np.where(good)[0]
             back_pts, back_status, _ = cv2.calcOpticalFlowPyrLK(gray, self.prev_gray, next_pts[idx], None, **self.lk_params)
             fb_err = np.linalg.norm(prev_pts[idx, 0] - back_pts[:, 0], axis=1)
@@ -139,8 +150,8 @@ class FeatureTracker:
 
         # 5. Ưu tiên track sống lâu + bổ sung điểm mới
         self._apply_track_priority_mask(gray.shape, lost_tracks)
-        min_feature_thresh = int(self.max_features * 0.85)
-        if len(self.current_points) < min_feature_thresh or (self.frame_counter % 5 == 0 and len(self.current_points) < self.max_features):
+        min_feature_thresh = int(self.max_features * self.redetect_ratio)
+        if len(self.current_points) < min_feature_thresh or (self.frame_counter % self.detect_every == 0 and len(self.current_points) < self.max_features):
             self._detect_features_in_grid(gray)
 
         self.prev_gray = gray

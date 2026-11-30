@@ -163,7 +163,13 @@ class XtionRgbdCamera:
     """
     def __init__(self, camera_id: int = 0, openni2_dir: Optional[str] = None,
                  min_depth: float = 0.5, max_depth: float = 3.5, allow_webcam: bool = True,
-                 mode: str = "auto"):
+                 mode: str = "auto", resolution: str = "vga", threaded: bool = False,
+                 make_depth_vis: bool = True):
+        """
+        resolution    : "vga" (640x480) hoặc "qvga" (320x240 - Xtion hỗ trợ gốc, giảm ~4x chi phí front-end).
+        threaded      : đọc OpenNI2/UVC ở luồng riêng -> thời gian chờ USB + chuyển đổi chồng lên xử lý VIO.
+        make_depth_vis: tạo ảnh độ sâu giả màu (chỉ cần cho cửa sổ X11 / web dashboard).
+        """
         self.camera_id = camera_id
         self.openni2_dir = openni2_dir
         self.min_depth = min_depth
@@ -171,14 +177,24 @@ class XtionRgbdCamera:
         self.allow_webcam = allow_webcam
         self.mode = mode.lower()  # "auto", "opencv", "xtion"
 
-        self.width = 640
-        self.height = 480
+        self.resolution = resolution.lower()
+        if self.resolution not in ("vga", "qvga"):
+            raise ValueError("resolution phai la 'vga' hoac 'qvga'")
+        self.width, self.height = (640, 480) if self.resolution == "vga" else (320, 240)
+        self.threaded = threaded
+        self.make_depth_vis = make_depth_vis
+        self._grab_thread = None
+        self._grab_cond = threading.Condition()
+        self._grab_latest = None
+        self._grab_seq = 0
+        self._read_seq = 0
         
         # Tiêu cự quang học chuẩn Asus Xtion Pro / Webcam
-        self.fx = 525.0
-        self.fy = 525.0
-        self.cx = 319.5
-        self.cy = 239.5
+        sc = self.width / 640.0
+        self.fx = 525.0 * sc
+        self.fy = 525.0 * sc
+        self.cx = (319.5 + 0.5) * sc - 0.5
+        self.cy = (239.5 + 0.5) * sc - 0.5
         self.K = np.array([
             [self.fx, 0.0, self.cx],
             [0.0, self.fy, self.cy],
@@ -253,7 +269,7 @@ class XtionRgbdCamera:
             if self._try_init_openni2():
                 self.backend_mode = "OPENNI2"
                 print(f"[XTION_RGBD] Connected successfully to Asus Xtion Pro via OpenNI2!")
-                print(f"[XTION_RGBD] 100% Native RGB (640x480) & Real 16-bit Millimeter Depth Active!")
+                print(f"[XTION_RGBD] Native RGB ({self.width}x{self.height}) & Real 16-bit Millimeter Depth Active!")
                 return
             else:
                 driver_issue = self._check_and_report_driver_status()
@@ -454,6 +470,43 @@ class XtionRgbdCamera:
         if not self.is_running:
             return False, np.empty(0), np.empty(0), np.empty(0)
 
+        if self.threaded and self.backend_mode in ("OPENNI2", "UVC_OPENCV"):
+            return self._read_threaded()
+        return self._read_backend()
+
+    # ------------------------------------------------------------------
+    # Đọc ở luồng riêng (producer) - luồng chính chỉ lấy khung mới nhất
+    # ------------------------------------------------------------------
+    def _start_grabber(self):
+        if self._grab_thread is not None:
+            return
+        self._grab_thread = threading.Thread(target=self._grab_loop, daemon=True)
+        self._grab_thread.start()
+        print("[RGBD_CAM] Doc camera o luong rieng (threaded grab) - chong cheo I/O USB voi xu ly VIO.")
+
+    def _grab_loop(self):
+        while self.is_running:
+            res = self._read_backend()
+            with self._grab_cond:
+                self._grab_latest = (res, self.last_timestamp)
+                self._grab_seq += 1
+                self._grab_cond.notify_all()
+            if not res[0]:
+                time.sleep(0.005)
+
+    def _read_threaded(self):
+        self._start_grabber()
+        with self._grab_cond:
+            self._grab_cond.wait_for(lambda: self._grab_seq != self._read_seq or not self.is_running, timeout=0.5)
+            if self._grab_latest is None:
+                return False, np.empty(0), np.empty(0), np.empty(0)
+            self.frames_dropped = getattr(self, "frames_dropped", 0) + max(0, self._grab_seq - self._read_seq - 1)
+            self._read_seq = self._grab_seq
+            res, ts = self._grab_latest
+        self.last_timestamp = ts
+        return res
+
+    def _read_backend(self) -> Tuple[bool, np.ndarray, np.ndarray, np.ndarray]:
         if self.backend_mode == "OPENNI2":
             return self._read_openni2()
         elif self.backend_mode == "UVC_OPENCV":
@@ -556,6 +609,8 @@ class XtionRgbdCamera:
 
     def colorize_depth(self, depth_meters: np.ndarray, target_w: int = 160, target_h: int = 120) -> np.ndarray:
         """Chuyển đổi bản đồ chiều sâu sang thumbnail Turbo/Jet trực quan với hiệu năng cao (16x nhanh hơn)."""
+        if not self.make_depth_vis:
+            return None
         if depth_meters is None or depth_meters.size == 0:
             return np.zeros((target_h, target_w, 3), dtype=np.uint8)
 
@@ -577,6 +632,10 @@ class XtionRgbdCamera:
     def stop(self):
         """Dừng thu nhận và giải phóng phần cứng."""
         self.is_running = False
+        if self._grab_thread is not None:
+            with self._grab_cond:
+                self._grab_cond.notify_all()
+            self._grab_thread.join(timeout=1.0)
         if self.ai_depth:
             self.ai_depth.stop()
         if self.depth_stream:

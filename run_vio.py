@@ -37,10 +37,11 @@ if __name__ == '__main__':
 
     port_to_use = "none" if args.no_imu else args.port
 
+    upg = vio_upgrade_kwargs(args)  # phai goi truoc: --jetson co the giam args.features
     run_vio_pipeline(camera_id=args.camera, port=port_to_use, baudrate=args.baud,
                      max_features=args.features, openni2_dir=args.openni2_dir,
                      min_depth=args.min_depth, max_depth=args.max_depth,
                      extrinsic_x=args.extrinsic_x, extrinsic_y=args.extrinsic_y, extrinsic_z=args.extrinsic_z,
                      voxel_size=args.voxel_size, allow_webcam=args.allow_webcam, mode=args.mode,
                      headless=args.headless, web=(not args.no_web), web_port=args.web_port,
-                     **vio_upgrade_kwargs(args))
+                     **upg)

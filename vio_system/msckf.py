@@ -172,15 +172,22 @@ def lookup_depth_batch(depth_map: np.ndarray, uv: np.ndarray, min_depth: float =
     valid = (patch >= min_depth) & (patch <= max_depth) & ~oob
     n_valid = valid.sum(axis=1)
     n_total = (~oob).sum(axis=1)
-    patch_nan = np.where(valid, patch, np.nan)
-    with np.errstate(all='ignore'):
-        import warnings
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=RuntimeWarning)
-            med = np.nanmedian(patch_nan, axis=1)
-            spread = np.nanmax(patch_nan, axis=1) - np.nanmin(patch_nan, axis=1)
-    ok = inside & (n_valid >= np.maximum(3, n_total // 3)) & (spread <= 0.03 * med + 0.02)
-    out[ok] = med[ok]
+    # Chỉ tính trung vị cho hàng đủ pixel hợp lệ -> không sinh NaN, không phát RuntimeWarning.
+    # (Bản trước gọi warnings.catch_warnings() mỗi khung: trên Python 3.6 điều này xoá bộ nhớ
+    #  "đã cảnh báo" nên NumPy 1.13 in lại RuntimeWarning ở MỌI khung -> spam log trên Jetson.)
+    enough = inside & (n_valid >= np.maximum(3, n_total // 3))
+    if not np.any(enough):
+        return out
+    sub = np.sort(np.where(valid[enough], patch[enough], np.inf), axis=1)  # pixel hợp lệ dồn về đầu
+    nv = n_valid[enough]
+    rows = np.arange(len(nv))
+    lo = sub[rows, (nv - 1) // 2]
+    hi = sub[rows, nv // 2]
+    med = 0.5 * (lo + hi)
+    spread = sub[rows, nv - 1] - sub[rows, 0]
+    good = spread <= 0.03 * med + 0.02
+    idx = np.where(enough)[0][good]
+    out[idx] = med[good]
     return out
 
 
@@ -315,7 +322,10 @@ class MSCKF:
                       "att_rejected": 0}
 
         self.last_imu_time: Optional[float] = None
-        self._imu_motion_hist: List[Tuple[float, float, float]] = []   # (t, |w|, | |f| - g |)
+        self._imu_motion_hist: List[Tuple[float, float, float]] = []   # (t, |w|, |f|)
+        self._init_acc: List[np.ndarray] = []
+        self._last_att_time: Optional[float] = None
+        self.attitude_update_period = 0.1     # s - 10 Hz là đủ, tránh dùng lại thông tin AHRS tương quan
         self._initialized_attitude = False
         self._propagated_since_aug = False
 
@@ -365,8 +375,8 @@ class MSCKF:
         except np.linalg.LinAlgError:
             return False
         dx = K @ r
-        I_KH = np.eye(self.state_dim) - K @ H
-        self.P = I_KH @ self.P @ I_KH.T + K @ Rn @ K.T
+        # P = P - K S K^T = P - K (H P): O(m n^2) thay vì Joseph O(n^3) - nhanh hơn nhiều trên ARM
+        self.P = self.P - K @ PHt.T
         self._symmetrize()
         self._inject(dx)
         return True
@@ -414,12 +424,23 @@ class MSCKF:
         gyro = np.asarray(gyro, dtype=np.float64)
         if float(np.linalg.norm(accel)) >= 0.5:
             self._imu_motion_hist.append((timestamp, float(np.linalg.norm(gyro - self.bg)),
-                                          abs(float(np.linalg.norm(accel)) - 9.80665)))
+                                          float(np.linalg.norm(accel))))
             if len(self._imu_motion_hist) > 64:
                 self._imu_motion_hist = self._imu_motion_hist[-64:]
 
         if not self._initialized_attitude and self.frame_counter == 0:
-            self._initialize_attitude(accel, rpy_deg)
+            # Khởi tạo từ trung bình 10 mẫu đầu: hướng (roll/pitch) và ĐỘ LỚN trọng trường đo được
+            if float(np.linalg.norm(accel)) >= 0.5:
+                self._init_acc.append(accel.copy())
+            if len(self._init_acc) < 10:
+                self.last_imu_time = timestamp
+                return
+            acc_mean = np.mean(self._init_acc, axis=0)
+            g_meas = float(np.linalg.norm(acc_mean))
+            if 9.0 < g_meas < 10.6:
+                # Hấp thụ sai số scale tĩnh của gia tốc kế (log Jetson: |a| = 9.46)
+                self.gravity = np.array([0.0, 0.0, -g_meas])
+            self._initialize_attitude(acc_mean, rpy_deg)
 
         if self.last_imu_time is None:
             self.last_imu_time = timestamp
@@ -487,19 +508,24 @@ class MSCKF:
         self.v_wi = v_new
         self._propagated_since_aug = True
 
-        if self.is_stationary:
-            self._update_zero_velocity()
-
+        # ZUPT chạy ở tần số khung hình (update_rgbd_pnp), không chạy mỗi mẫu IMU
         if rpy_deg is not None and self.use_attitude_update:
-            self._update_attitude(rpy_deg)
+            if self._last_att_time is None or timestamp - self._last_att_time >= self.attitude_update_period:
+                self._last_att_time = timestamp
+                self._update_attitude(rpy_deg)
 
     def imu_is_still(self, window: float = 0.3, gyro_thresh: float = 0.03, acc_thresh: float = 0.25) -> Optional[bool]:
-        """IMU xác nhận đứng yên trong `window` giây gần nhất (None nếu không có dữ liệu IMU)."""
+        """
+        IMU xác nhận đứng yên trong `window` giây gần nhất (None nếu không có dữ liệu IMU).
+        Dùng ĐỘ DAO ĐỘNG của |a| (max - min) thay vì so với 9.80665: log Jetson cho |a| = 9.46 khi
+        đứng yên (sai số scale/bias ~0.35 m/s^2) khiến bản trước không bao giờ nhận ra trạng thái tĩnh.
+        """
         if not self._imu_motion_hist:
             return None
         t_end = self._imu_motion_hist[-1][0]
         recent = [h for h in self._imu_motion_hist if h[0] >= t_end - window]
-        return all(h[1] < gyro_thresh and h[2] < acc_thresh for h in recent)
+        norms = [h[2] for h in recent]
+        return all(h[1] < gyro_thresh for h in recent) and (max(norms) - min(norms)) < acc_thresh
 
     def _update_attitude(self, rpy_deg: np.ndarray):
         """Phép đo hướng từ AHRS (PX4_EKF / Xsens): r = Log(R_wi^T * R_meas)."""

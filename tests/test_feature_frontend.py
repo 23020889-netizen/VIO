@@ -98,3 +98,41 @@ def test_klt_tracks_known_translation(use_learned, toy_onnx_model):
         prev = cur
     assert len(cur) > 60
     assert np.median(errs) < 0.2
+
+
+def test_threaded_camera_overlaps_io_and_processing():
+    """Đọc camera ở luồng riêng: tổng thời gian ~ max(I/O, xử lý) thay vì I/O + xử lý."""
+    import time
+    from vio_system.xtion_rgbd import XtionRgbdCamera
+
+    class FakeCam(XtionRgbdCamera):
+        def _read_backend(self):
+            time.sleep(0.03)                       # chờ USB 30 ms
+            self.last_timestamp = time.time()
+            return True, np.zeros((480, 640, 3), np.uint8), np.zeros((480, 640), np.float32), None
+
+    def loop(threaded):
+        cam = FakeCam(camera_id=-1, threaded=threaded)
+        cam.is_running = True
+        cam.backend_mode = "OPENNI2"
+        t0 = time.time()
+        for _ in range(15):
+            ok, *_ = cam.read()
+            assert ok
+            time.sleep(0.025)                      # xử lý VIO 25 ms
+        dt = (time.time() - t0) / 15
+        cam.is_running = False
+        if cam._grab_thread is not None:
+            cam._grab_thread.join(timeout=1.0)
+        return dt
+
+    seq, thr = loop(False), loop(True)
+    assert seq > 0.05
+    assert thr < 0.042
+
+
+def test_qvga_scales_intrinsics():
+    from vio_system.xtion_rgbd import XtionRgbdCamera
+    cam = XtionRgbdCamera(camera_id=-1, resolution="qvga")
+    assert (cam.width, cam.height) == (320, 240)
+    assert abs(cam.fx - 262.5) < 1e-9 and abs(cam.cx - 159.5) < 1e-9
